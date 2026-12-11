@@ -487,11 +487,17 @@ impl PictureWriter {
     /// empty motion, so pictures referencing it can still be decoded.
     fn abandon(&mut self) {
         let total = self.pic.progress.total();
+        // Mid-grey at the picture's bit depth: 128, or 512 as 2 bytes LE.
+        let mid: &[u8] = if self.pic.sample_bytes == 2 {
+            &[0x00, 0x02]
+        } else {
+            &[128]
+        };
         for p in 0..3 {
             let from = self.pic.plane_bytes(p, self.rows);
             let len = self.pic.planes[p].len() - from;
             // SAFETY: unique writer; the range is unpublished and in bounds.
-            unsafe { self.pic.planes[p].fill(from, len, 128) };
+            unsafe { self.pic.planes[p].fill(from, len, mid) };
         }
         let total_mbs = self.pic.mb_width as usize * total as usize;
         let _ = self.pic.motion.set(Motion::unavailable(total_mbs));
@@ -552,6 +558,33 @@ impl Dpb {
     /// Update capacity when a new SPS is parsed.
     pub fn set_max_ref_frames(&mut self, max_ref_frames: u32) {
         self.max_ref_frames = max_ref_frames as usize;
+    }
+
+    /// Drop every picture coded in another format than `width` x
+    /// `frame_height` (coded frame size; fields are half as high) with
+    /// `sample_bytes` and 4:2:2 or not. A new SPS may only be activated at an
+    /// IDR picture, which empties the DPB anyway; a damaged stream can change
+    /// it without one, and pictures of another size must not be used as
+    /// references (nor paired into a frame).
+    pub fn retain_format(
+        &mut self,
+        width: u32,
+        frame_height: u32,
+        sample_bytes: u8,
+        chroma_422: bool,
+    ) {
+        self.entries.retain(|e| {
+            let p = &e.pic;
+            let height = if p.structure == PictureStructure::Frame {
+                frame_height
+            } else {
+                frame_height / 2
+            };
+            p.width == width
+                && p.height == height
+                && p.sample_bytes == sample_bytes
+                && p.chroma_422 == chroma_422
+        });
     }
 
     /// Clear the entire DPB. Called on IDR.

@@ -24,9 +24,10 @@
 //! test stream both ways and compare byte for byte.
 //!
 //! On streams with macroblock-level decode errors the threaded decoder
-//! conceals rather than drops: a picture whose slices all fail becomes a
-//! mid-grey stand-in, and rows published before a slice failed are kept.
-//! Output can then differ from the serial decoder.
+//! conceals rather than drops: as in the serial decoder, a slice that fails
+//! keeps the macroblocks it decoded before the error, and a picture whose
+//! worker panics becomes a mid-grey stand-in. Which errors are reported,
+//! and so which frames are output, can then differ from the serial decoder.
 //!
 //! Field pictures and MBAFF are supported.
 //!
@@ -35,10 +36,9 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use crate::bitstream::BitstreamReader;
 use crate::decoder::{
@@ -55,9 +55,11 @@ use crate::sps::Sps;
 type WorkerResult = Result<PictureState, DecodeError>;
 
 /// Picture currently accumulating slices on the coordinator.
-struct OpenPicture {
+struct OpenPicture<M> {
     seq: u64,
     slices: Vec<SlicePlan>,
+    /// Metadata of the slice that started the picture.
+    meta: M,
 }
 
 /// H.264 decoder that decodes several pictures concurrently and emits
@@ -81,39 +83,55 @@ struct OpenPicture {
 ///     println!("POC {}", frame.pic_order_cnt);
 /// }
 /// ```
-pub struct ThreadedDecoder {
+///
+/// It is generic as `ThreadedDecoder<M = ()>`, like
+/// [`OrderedDecoder<M>`](crate::decoder::OrderedDecoder):
+/// [`decode_nal_with_meta`](ThreadedDecoder::decode_nal_with_meta) and
+/// [`flush_with_meta`](ThreadedDecoder::flush_with_meta) return `(Frame, M)`
+/// pairs, which are the same as `OrderedDecoder`'s on well-formed streams.
+/// The metadata stays on the calling thread, so `M` needs no `Send` bound.
+pub struct ThreadedDecoder<M = ()> {
     threads: usize,
     sps_table: BTreeMap<u32, Arc<Sps>>,
     pps_table: BTreeMap<u32, Arc<Pps>>,
     /// DPB of pictures that may still be decoding on workers.
     dpb: Dpb,
-    open: Option<OpenPicture>,
+    open: Option<OpenPicture<M>>,
     next_seq: u64,
     /// Next picture (in coded order) to hand to the output stage.
     commit_next: u64,
-    /// Reorder-buffer GOP tag per dispatched picture.
-    gops: HashMap<u64, u32>,
+    /// Reorder-buffer GOP tag and metadata per dispatched picture.
+    gops: HashMap<u64, (u32, M)>,
     results: BTreeMap<u64, WorkerResult>,
     done_tx: Sender<(u64, WorkerResult)>,
     done_rx: Receiver<(u64, WorkerResult)>,
+    /// Worker threads not yet joined; a worker sends its result before its
+    /// thread finishes, so this can hold more than `unreported` workers.
     inflight: VecDeque<JoinHandle<()>>,
+    /// Pictures dispatched whose results have not been received yet.
+    unreported: usize,
     /// First field of a field pair awaiting its complement (serial
     /// `Decoder::pending_field` equivalent; handled at commit time).
     pending_field: Option<Frame>,
+    /// Metadata of `pending_field`, set exactly when it is: a field pair
+    /// takes its first field's metadata, and a lone field keeps its own.
+    pending_meta: Option<M>,
     /// Whether the most recent commit produced an output frame.
     last_commit_output: bool,
     first_error: Option<DecodeError>,
     // Display-order reorder buffer with OrderedDecoder semantics.
-    buffer: Vec<(u32, Frame)>,
+    buffer: Vec<(u32, Frame, M)>,
     gop_id: u32,
     max_depth: usize,
     /// SeeMyMac: see [`Decoder::set_fill_truncated_p_slices`](crate::decoder::Decoder::set_fill_truncated_p_slices).
     fill_truncated_p: bool,
     /// SeeMyMac: output each picture as soon as it is decoded (no reordering).
     low_delay: bool,
+    /// SeeMyMac: see [`ThreadedDecoder::set_report_damaged_pictures`].
+    report_damaged: bool,
 }
 
-impl ThreadedDecoder {
+impl<M> ThreadedDecoder<M> {
     /// Create a decoder that keeps up to `threads` pictures decoding
     /// concurrently (clamped to at least 1), with the default reorder depth.
     pub fn new(threads: usize) -> Self {
@@ -137,7 +155,9 @@ impl ThreadedDecoder {
             done_tx,
             done_rx,
             inflight: VecDeque::new(),
+            unreported: 0,
             pending_field: None,
+            pending_meta: None,
             last_commit_output: false,
             first_error: None,
             buffer: Vec::new(),
@@ -145,6 +165,7 @@ impl ThreadedDecoder {
             max_depth: max_depth.max(1),
             fill_truncated_p: false,
             low_delay: false,
+            report_damaged: false,
         }
     }
 
@@ -162,22 +183,20 @@ impl ThreadedDecoder {
         self.low_delay = on;
     }
 
+    /// SeeMyMac: report a picture with a slice that failed as an error, as
+    /// 0.6.1 did for a single-slice picture, instead of outputting it with the
+    /// macroblocks decoded before the failure. The damaged picture is still
+    /// completed for later pictures to reference, so a caller that asks the
+    /// encoder for a keyframe on an error learns that the picture was damaged.
+    pub fn set_report_damaged_pictures(&mut self, on: bool) {
+        self.report_damaged = on;
+    }
+
     /// SeeMyMac: the current picture is complete (for streams with one slice
     /// per picture); start decoding it now rather than when the next
     /// picture's first slice arrives.
     pub fn end_picture(&mut self) {
         self.close_open_picture();
-    }
-
-    /// SeeMyMac: return the frames that finished decoding since the last call,
-    /// without waiting. Worker decode errors are reported here too.
-    pub fn poll(&mut self) -> Result<Vec<Frame>, DecodeError> {
-        let mut out = Vec::new();
-        self.pump(&mut out);
-        match self.first_error.take() {
-            Some(e) => Err(e),
-            None => Ok(out),
-        }
     }
 
     /// SeeMyMac: number of pictures dispatched but not yet returned.
@@ -201,13 +220,80 @@ impl ThreadedDecoder {
         let (n, d) = self.frame_rate()?;
         Some(n as f64 / d as f64)
     }
+}
+
+impl ThreadedDecoder<()> {
+    /// SeeMyMac: return the frames that finished decoding since the last
+    /// call, without waiting, and the first decode error pending, if any (from
+    /// a worker, or deferred by an earlier `decode_nal` that had frames to
+    /// return). Frames are returned even when there is an error.
+    pub fn poll(&mut self) -> (Vec<Frame>, Option<DecodeError>) {
+        let mut out = Vec::new();
+        self.pump(&mut out);
+        (out.into_iter().map(|(frame, _)| frame).collect(), self.first_error.take())
+    }
 
     /// Feed one NAL unit and return any frames that have become ready, in
     /// display order.
     ///
-    /// Errors from slice headers are reported immediately; errors from
-    /// macroblock decoding on a worker are reported on a later call.
+    /// Errors from slice headers are reported on the call that finds them;
+    /// errors from macroblock decoding on a worker are reported on a later
+    /// call. An error never discards frames that are ready: when a call has
+    /// frames to return it returns them, and the first error pending is
+    /// reported on the next call that has none. `flush` drops a pending error.
     pub fn decode_nal(&mut self, nal: &NalUnit) -> Result<Vec<Frame>, DecodeError> {
+        Ok(self
+            .decode_nal_buffered(nal, ())?
+            .into_iter()
+            .map(|(frame, _)| frame)
+            .collect())
+    }
+
+    /// Finish all in-flight pictures and return every remaining frame in
+    /// display order. Call once after the last `decode_nal`.
+    pub fn flush(&mut self) -> Vec<Frame> {
+        self.flush_buffered()
+            .into_iter()
+            .map(|(frame, _)| frame)
+            .collect()
+    }
+}
+
+impl<M> ThreadedDecoder<M> {
+    /// Feed one NAL unit with per-picture metadata and return any frames that
+    /// have become ready, in display order, each with its metadata.
+    ///
+    /// Metadata is taken from the slice NAL that starts a picture and ignored
+    /// for other NALs; continuation slices keep the metadata of the picture's
+    /// first slice, and a field pair keeps the metadata of its first field. On
+    /// well-formed streams the pairs are those of
+    /// [`OrderedDecoder::decode_nal_with_meta`](crate::decoder::OrderedDecoder::decode_nal_with_meta).
+    ///
+    /// Errors from slice headers are reported on the call that finds them;
+    /// errors from macroblock decoding on a worker are reported on a later
+    /// call. An error never discards frames that are ready: when a call has
+    /// frames to return it returns them, and the first error pending is
+    /// reported on the next call that has none. `flush` drops a pending error.
+    pub fn decode_nal_with_meta(
+        &mut self,
+        nal: &NalUnit,
+        meta: M,
+    ) -> Result<Vec<(Frame, M)>, DecodeError> {
+        self.decode_nal_buffered(nal, meta)
+    }
+
+    /// Finish all in-flight pictures and return every remaining frame with its
+    /// metadata in display order. Call once after the last
+    /// `decode_nal_with_meta`.
+    pub fn flush_with_meta(&mut self) -> Vec<(Frame, M)> {
+        self.flush_buffered()
+    }
+
+    fn decode_nal_buffered(
+        &mut self,
+        nal: &NalUnit,
+        meta: M,
+    ) -> Result<Vec<(Frame, M)>, DecodeError> {
         let mut out = Vec::new();
         match nal.nal_unit_type {
             NalUnitType::Sps | NalUnitType::Pps => {
@@ -226,7 +312,7 @@ impl ThreadedDecoder {
                     // previous picture.
                     self.close_open_picture();
                     self.pump(&mut out);
-                    while self.inflight.len() >= self.threads {
+                    while self.unreported >= self.threads {
                         self.wait_one_completion();
                         self.pump(&mut out);
                     }
@@ -241,6 +327,7 @@ impl ThreadedDecoder {
                             self.open = Some(OpenPicture {
                                 seq,
                                 slices: Vec::new(),
+                                meta,
                             });
                         }
                         self.open.as_mut().unwrap().slices.push(plan);
@@ -248,6 +335,12 @@ impl ThreadedDecoder {
                     // The serial decoder swallows a failed continuation slice
                     // when it already holds part of the picture.
                     Err(_) if self.open.is_some() => {}
+                    // Frames that are ready are returned first, and the
+                    // error is reported on a later call.
+                    Err(e) if !out.is_empty() => {
+                        self.first_error.get_or_insert(e);
+                        return Ok(out);
+                    }
                     Err(e) => return Err(e),
                 }
 
@@ -261,15 +354,15 @@ impl ThreadedDecoder {
             _ => {}
         }
         self.pump(&mut out);
-        if let Some(e) = self.first_error.take() {
-            return Err(e);
+        if out.is_empty() {
+            if let Some(e) = self.first_error.take() {
+                return Err(e);
+            }
         }
         Ok(out)
     }
 
-    /// Finish all in-flight pictures and return every remaining frame in
-    /// display order. Call once after the last `decode_nal`.
-    pub fn flush(&mut self) -> Vec<Frame> {
+    fn flush_buffered(&mut self) -> Vec<(Frame, M)> {
         let closed = self.close_open_picture();
         let mut out = Vec::new();
         while let Some(handle) = self.inflight.pop_front() {
@@ -281,12 +374,13 @@ impl ThreadedDecoder {
         // Serial flush: finalize the last picture; if that produced no frame,
         // output a lone pending field as a half-height frame.
         if !closed || !self.last_commit_output {
-            if let Some(field) = self.pending_field.take() {
-                self.buffer.push((self.gop_id, field));
+            if let (Some(field), Some(meta)) = (self.pending_field.take(), self.pending_meta.take())
+            {
+                self.buffer.push((self.gop_id, field, meta));
             }
         }
-        self.buffer.sort_by_key(|(g, f)| (*g, f.pic_order_cnt));
-        out.extend(self.buffer.drain(..).map(|(_, f)| f));
+        self.buffer.sort_by_key(|(g, f, _)| (*g, f.pic_order_cnt));
+        out.extend(self.buffer.drain(..).map(|(_, f, m)| (f, m)));
         out
     }
 
@@ -351,41 +445,74 @@ impl ThreadedDecoder {
         if has_mmco5(&last.header.mmco_ops) {
             self.gop_id += 1;
         }
-        self.gops.insert(open.seq, self.gop_id);
+        self.gops.insert(open.seq, (self.gop_id, open.meta));
 
         let seq = open.seq;
         let slices = open.slices;
         let done_tx = self.done_tx.clone();
+        let report_damaged = self.report_damaged;
         let handle = std::thread::spawn(move || {
             // A panic drops the writer during unwinding, which completes the
             // picture with stand-in content so no reader waits forever.
-            let result = catch_unwind(AssertUnwindSafe(move || run_picture(slices, writer)))
-                .unwrap_or(Err(DecodeError::InvalidSyntax("decode worker panicked")));
+            let result = match catch_unwind(AssertUnwindSafe(move || run_picture(slices, writer, report_damaged))) {
+                Ok(result) => result,
+                Err(_) => {
+                    #[cfg(test)]
+                    tests::WORKER_PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(DecodeError::InvalidSyntax("decode worker panicked"))
+                }
+            };
             let _ = done_tx.send((seq, result));
         });
         self.inflight.push_back(handle);
+        self.unreported += 1;
         true
     }
 
     /// Collect finished pictures and hand them to the output stage in coded
     /// order, emitting display-ready frames into `out`.
-    fn pump(&mut self, out: &mut Vec<Frame>) {
+    fn pump(&mut self, out: &mut Vec<(Frame, M)>) {
         while let Ok((seq, res)) = self.done_rx.try_recv() {
             self.results.insert(seq, res);
+            self.unreported -= 1;
         }
         self.inflight.retain(|h| !h.is_finished());
 
         while let Some(res) = self.results.remove(&self.commit_next) {
-            let gop = self.gops.remove(&self.commit_next).unwrap_or(self.gop_id);
+            let (gop, meta) = self
+                .gops
+                .remove(&self.commit_next)
+                .expect("every dispatched picture has a recorded GOP and metadata");
             self.commit_next += 1;
             match res {
-                Ok(ps) => match finish_output(ps, &mut self.pending_field) {
-                    Some(frame) => {
-                        self.last_commit_output = true;
-                        self.push_frame(gop, frame, out);
+                Ok(ps) => {
+                    let is_field = ps.field_pic_flag;
+                    match finish_output(ps, &mut self.pending_field) {
+                        Some(frame) => {
+                            // A second field completes the pair, which keeps
+                            // the first field's metadata. A frame picture
+                            // keeps its own and leaves a pending field alone.
+                            let meta = match (is_field, self.pending_meta.take()) {
+                                (true, Some(first)) => first,
+                                (false, pending) => {
+                                    self.pending_meta = pending;
+                                    meta
+                                }
+                                (true, None) => meta,
+                            };
+                            self.last_commit_output = true;
+                            self.push_frame(gop, frame, meta, out);
+                        }
+                        None => {
+                            // A field held as a first field (or replacing a
+                            // stale one) takes this picture's metadata
+                            if is_field {
+                                self.pending_meta = self.pending_field.as_ref().map(|_| meta);
+                            }
+                            self.last_commit_output = false;
+                        }
                     }
-                    None => self.last_commit_output = false,
-                },
+                }
                 Err(e) => {
                     if self.first_error.is_none() {
                         self.first_error = Some(e);
@@ -396,15 +523,13 @@ impl ThreadedDecoder {
         }
     }
 
-    /// Block until a worker result arrives or a short timeout passes. The
-    /// timeout matters because a result may already have been drained by an
-    /// earlier `pump` while its handle still reads as running.
+    /// Block until a worker result arrives. Callers wait only while a
+    /// dispatched picture is unreported, and a worker always sends its result,
+    /// even after a panic, so this returns.
     fn wait_one_completion(&mut self) {
-        match self.done_rx.recv_timeout(Duration::from_millis(20)) {
-            Ok((seq, res)) => {
-                self.results.insert(seq, res);
-            }
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
+        if let Ok((seq, res)) = self.done_rx.recv() {
+            self.results.insert(seq, res);
+            self.unreported -= 1;
         }
     }
 
@@ -412,14 +537,14 @@ impl ThreadedDecoder {
     /// coded order, so the first frame of a newer GOP proves every older GOP
     /// is complete: drain them as one POC-sorted batch (what OrderedDecoder
     /// does when the IDR NAL arrives), then push and bound the depth.
-    fn push_frame(&mut self, gop: u32, frame: Frame, out: &mut Vec<Frame>) {
+    fn push_frame(&mut self, gop: u32, frame: Frame, meta: M, out: &mut Vec<(Frame, M)>) {
         if self.low_delay {
-            out.push(frame);
+            out.push((frame, meta));
             return;
         }
-        if self.buffer.iter().any(|(g, _)| *g < gop) {
-            let mut completed: Vec<(u32, Frame)> = Vec::new();
-            let mut remaining: Vec<(u32, Frame)> = Vec::with_capacity(self.buffer.len());
+        if self.buffer.iter().any(|(g, _, _)| *g < gop) {
+            let mut completed = Vec::new();
+            let mut remaining = Vec::with_capacity(self.buffer.len());
             for entry in self.buffer.drain(..) {
                 if entry.0 < gop {
                     completed.push(entry);
@@ -427,25 +552,26 @@ impl ThreadedDecoder {
                     remaining.push(entry);
                 }
             }
-            completed.sort_by_key(|(g, f)| (*g, f.pic_order_cnt));
-            out.extend(completed.into_iter().map(|(_, f)| f));
+            completed.sort_by_key(|(g, f, _)| (*g, f.pic_order_cnt));
+            out.extend(completed.into_iter().map(|(_, f, m)| (f, m)));
             self.buffer = remaining;
         }
-        self.buffer.push((gop, frame));
+        self.buffer.push((gop, frame, meta));
         while self.buffer.len() > self.max_depth {
             let idx = self
                 .buffer
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, (g, f))| (*g, f.pic_order_cnt))
+                .min_by_key(|(_, (g, f, _))| (*g, f.pic_order_cnt))
                 .map(|(i, _)| i)
                 .unwrap();
-            out.push(self.buffer.remove(idx).1);
+            let (_, frame, meta) = self.buffer.remove(idx);
+            out.push((frame, meta));
         }
     }
 }
 
-impl Drop for ThreadedDecoder {
+impl<M> Drop for ThreadedDecoder<M> {
     fn drop(&mut self) {
         // Workers only wait on each other, never on the coordinator, so they
         // all finish on their own.
@@ -467,7 +593,7 @@ fn first_mb_index(plan: &SlicePlan) -> usize {
 
 /// Worker side: decode every slice of one picture, deblocking and publishing
 /// rows as they become final, then complete the shared picture.
-fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter) -> WorkerResult {
+fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter, report_damaged: bool) -> WorkerResult {
     let starts: Vec<usize> = slices.iter().map(first_mb_index).collect();
     let mut sync = RowSync {
         writer,
@@ -480,17 +606,14 @@ fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter) -> WorkerResult {
         // Rows a later slice may still write must not be deblocked or
         // published yet.
         sync.limit_mb = starts[k + 1..].iter().copied().min().unwrap_or(usize::MAX);
-        // Mirror the serial decoder's recovery: a failed slice leaves the
-        // picture as it was before that slice.
-        let backup = pending.clone();
-        let saved_unit = sync.next_unit;
+        // As in the serial decoder, a failed slice keeps the MBs it decoded
+        // before the error, and the picture carries on.
         match run_slice(plan, pending.take(), Some(&mut sync)) {
             Ok(ps) => pending = Some(ps),
-            Err(e) => {
-                pending = backup;
-                sync.next_unit = saved_unit;
+            Err(failure) => {
+                pending = Some(*failure.state);
                 if first_error.is_none() {
-                    first_error = Some(e);
+                    first_error = Some(failure.error);
                 }
             }
         }
@@ -502,6 +625,13 @@ fn run_picture(slices: Vec<SlicePlan>, writer: PictureWriter) -> WorkerResult {
         None => return Err(first_error.unwrap_or(DecodeError::InvalidSyntax("empty picture"))),
     };
     sync.finish(&mut ps);
+    // SeeMyMac: the picture is complete for later pictures to reference, but
+    // the caller hears that it is damaged.
+    if report_damaged {
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+    }
     Ok(ps)
 }
 
@@ -510,6 +640,12 @@ mod tests {
     use super::*;
     use crate::decoder::OrderedDecoder;
     use crate::nal::parse_annex_b;
+    use std::time::Duration;
+
+    /// Worker panics caught by `catch_unwind`, which would otherwise pass
+    /// unnoticed as decode errors.
+    pub(super) static WORKER_PANICS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     fn decode_serial(nals: &[NalUnit]) -> Vec<Frame> {
         let mut dec = OrderedDecoder::new();
@@ -591,6 +727,96 @@ mod tests {
     #[test]
     fn threaded_matches_serial_4_threads() {
         compare_all(4);
+    }
+
+    /// Decode with the NAL's index as metadata: non-slice NALs and
+    /// continuation slices must not change which index a frame carries.
+    fn decode_serial_meta(nals: &[NalUnit], max_depth: usize) -> Vec<(Frame, usize)> {
+        let mut dec = OrderedDecoder::with_max_depth(max_depth);
+        let mut frames = Vec::new();
+        for (i, nal) in nals.iter().enumerate() {
+            if let Ok(f) = dec.decode_nal_with_meta(nal, i) {
+                frames.extend(f);
+            }
+        }
+        frames.extend(dec.flush_with_meta());
+        frames
+    }
+
+    fn decode_threaded_meta(
+        nals: &[NalUnit],
+        threads: usize,
+        max_depth: usize,
+    ) -> Vec<(Frame, usize)> {
+        let mut dec = ThreadedDecoder::with_max_depth(threads, max_depth);
+        let mut frames = Vec::new();
+        for (i, nal) in nals.iter().enumerate() {
+            if let Ok(f) = dec.decode_nal_with_meta(nal, i) {
+                frames.extend(f);
+            }
+        }
+        frames.extend(dec.flush_with_meta());
+        frames
+    }
+
+    fn compare_all_meta(threads: usize, max_depth: usize) {
+        for path in all_streams() {
+            let data = std::fs::read(&path).unwrap();
+            let nals = parse_annex_b(&data);
+            let name = path.display().to_string();
+            let serial = decode_serial_meta(&nals, max_depth);
+            let threaded = decode_threaded_meta(&nals, threads, max_depth);
+            let (serial_frames, serial_meta): (Vec<_>, Vec<_>) = serial.into_iter().unzip();
+            let (threaded_frames, threaded_meta): (Vec<_>, Vec<_>) = threaded.into_iter().unzip();
+            assert_same(&name, &serial_frames, &threaded_frames);
+            assert_eq!(serial_meta, threaded_meta, "{name}: metadata differs");
+        }
+    }
+
+    #[test]
+    fn threaded_meta_matches_serial_1_thread() {
+        compare_all_meta(1, 16);
+    }
+
+    #[test]
+    fn threaded_meta_matches_serial_2_threads() {
+        compare_all_meta(2, 16);
+    }
+
+    #[test]
+    fn threaded_meta_matches_serial_4_threads() {
+        compare_all_meta(4, 16);
+    }
+
+    /// A small reorder depth evicts from a full buffer on most pictures.
+    #[test]
+    fn threaded_meta_matches_serial_small_max_depth() {
+        compare_all_meta(2, 2);
+    }
+
+    /// A flipped SPS bit turns the pictures into fields, and without NALs 15
+    /// and 17 (the fields that would pair with it) the IDR field is left
+    /// unpaired, followed by frames. The metadata path outputs the same
+    /// frames as the plain path: the lone field keeps its own metadata (the
+    /// IDR NAL, index 3) and does not pass it to the frame after it.
+    #[test]
+    fn unpaired_field_keeps_its_metadata() {
+        let data = std::fs::read("testdata/cabac_b_test.h264").unwrap();
+        let mut nals = parse_annex_b(&data);
+        nals[0].rbsp.to_mut()[3] ^= 0x02;
+        nals.remove(17);
+        nals.remove(15);
+        let plain = decode_threaded(&nals, 2);
+        assert_eq!(plain.len(), 5);
+        assert_eq!(plain[0].height, 32, "the IDR field is output alone");
+        let with_meta = decode_threaded_meta(&nals, 2, 16);
+        let pocs = |frames: &[Frame]| frames.iter().map(|f| f.pic_order_cnt).collect::<Vec<_>>();
+        let (frames, meta): (Vec<_>, Vec<_>) = with_meta.into_iter().unzip();
+        assert_eq!(pocs(&frames), pocs(&plain));
+        assert_eq!(meta[0], 3, "lone field: {meta:?}");
+        let mut distinct = meta.clone();
+        distinct.dedup();
+        assert_eq!(distinct, meta, "one picture's metadata on two frames");
     }
 
     #[test]
@@ -678,6 +904,46 @@ mod tests {
         }
     }
 
+    /// Truncating one slice NAL in the middle of a stream, inside or after its
+    /// header, loses that picture only: errors never discard frames that were
+    /// ready, whichever thread count and reorder depth.
+    #[test]
+    fn truncated_slice_keeps_other_pictures() {
+        let data = std::fs::read("testdata/p_multi_frame.h264").unwrap();
+        let slices: Vec<usize> = parse_annex_b(&data)
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n.nal_unit_type, NalUnitType::Slice | NalUnitType::SliceIdr))
+            .map(|(i, _)| i)
+            .collect();
+        let victim = slices[slices.len() / 2];
+        let all: Vec<i32> = decode_serial(&parse_annex_b(&data))
+            .iter()
+            .map(|f| f.pic_order_cnt)
+            .collect();
+        let lost = all[slices.len() / 2];
+        for len in 0..24 {
+            for threads in 1..=3 {
+                for max_depth in [0, 1, 16] {
+                    let mut nals = parse_annex_b(&data);
+                    nals[victim].rbsp.to_mut().truncate(len);
+                    let mut dec = ThreadedDecoder::with_max_depth(threads, max_depth);
+                    let mut got = Vec::new();
+                    for nal in &nals {
+                        if let Ok(frames) = dec.decode_nal(nal) {
+                            got.extend(frames.iter().map(|f| f.pic_order_cnt));
+                        }
+                    }
+                    got.extend(dec.flush().iter().map(|f| f.pic_order_cnt));
+                    assert!(
+                        all.iter().filter(|&&poc| poc != lost).all(|poc| got.contains(poc)),
+                        "cut to {len} bytes, {threads} threads, depth {max_depth}: got {got:?} of {all:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Malformed inputs from the fuzz corpus must not hang or panic the
     /// coordinator or its workers.
     #[test]
@@ -685,6 +951,7 @@ mod tests {
         let dir = format!("{}/testdata/fuzz_regressions", env!("CARGO_MANIFEST_DIR"));
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = entry.path();
+            let panics = WORKER_PANICS.load(std::sync::atomic::Ordering::Relaxed);
             let data = std::fs::read(&path).unwrap();
             let mut dec = ThreadedDecoder::new(3);
             if path.extension().is_some_and(|x| x == "h264") {
@@ -707,6 +974,12 @@ mod tests {
                 }
             }
             let _ = dec.flush();
+            assert_eq!(
+                WORKER_PANICS.load(std::sync::atomic::Ordering::Relaxed),
+                panics,
+                "{}: a decode worker panicked",
+                path.display()
+            );
         }
     }
 }

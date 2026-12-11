@@ -5,6 +5,97 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Per-picture metadata for `ThreadedDecoder`**: it is now
+  `ThreadedDecoder<M = ()>`, and `decode_nal_with_meta`/`flush_with_meta`
+  return `(Frame, M)` pairs, the same as `OrderedDecoder<M>`'s on well-formed
+  streams, so PTS values or container sample indices stay with the right
+  frame. `M` needs no `Send` bound, and `ThreadedDecoder<()>` keeps the plain
+  `decode_nal`/`flush`.
+
+### Fixed
+- **Pictures with many slices no longer copy the whole picture per slice**:
+  before every slice after the first, the decoder (and each `ThreadedDecoder`
+  worker) cloned the picture's state to roll back to if the slice failed. At
+  1080p that made 8 slices per picture 22% slower, one slice per macroblock
+  row 3.4x slower, and one slice per macroblock (x264 `--slice-max-mbs 1`)
+  about 190x slower, 1.4 s per frame. The copy is gone; output of valid
+  streams is unchanged.
+- **A slice that fails in its macroblock layer keeps what it decoded**: the
+  macroblocks before the error stay in the picture, as in FFmpeg, instead of
+  the picture being rolled back to before the slice (or dropped, when it was
+  the first slice). The picture is output as usual, so `Decoder::decode_nal`
+  no longer reports such an error, and no longer drops the previous picture
+  when a new picture's first slice fails. Header errors are still reported.
+- **Macroblocks no slice decoded are no longer deblocked**: they kept the
+  default macroblock data (intra, slice 0), so the filter ran at full
+  strength over them; a damaged stream with a few bytes per huge picture
+  took seconds to deblock empty pictures. As in FFmpeg, only decoded
+  macroblocks are filtered, and undecoded ones are unavailable as neighbours.
+  A picture with more than 65534 slices no longer overflows the slice
+  counter.
+- **Intra 4x4/8x8 mode prediction no longer builds a picture-sized table
+  per macroblock**: every I4x4 and I8x8 macroblock allocated and filled one
+  flag per macroblock of the picture to look up two neighbours, so an intra
+  picture cost time quadratic in its size. The neighbours are now checked
+  directly; output is unchanged and the bench streams allocate 2-6x less.
+- **8-bit field-coded motion compensation at the picture edge no longer
+  copies the whole reference field per block**: for a field macroblock or
+  field picture whose block reached past the edge, the field's lines were
+  copied into a new buffer on every call, which took seconds per picture at
+  large sizes (found as a timeout by the `decode_avcc` fuzz target). The
+  field is now read in place with its stride, as the 10-bit path already
+  did; output is unchanged.
+- **A damaged stream that switches SPS without an IDR no longer reads past
+  a reference picture**: references kept from the old SPS stayed in the DPB,
+  and two fields of different sizes were paired into a frame reference
+  shorter than its stated size, which motion compensation read past (found
+  by the `decode_avcc` fuzz target). Pictures of another size, bit depth or
+  chroma format are now dropped from the DPB when a slice activates an SPS,
+  as FFmpeg drops its references on such a change.
+- **`ThreadedDecoder` conceals a failed 10-bit picture with valid samples**:
+  a picture whose slices all fail is filled with mid-grey, which was the byte
+  128 at every bit depth. At 10 bits that made samples of 0x8080, far above
+  1023, and a later picture predicting from them overflowed in intra
+  prediction (found by the `decode_threaded` fuzz target). The fill is now
+  512 at 10 bits.
+- **`ThreadedDecoder` no longer drops ready frames when it reports an error**:
+  a worker's macroblock error from an earlier picture, or a slice header
+  error on a slice that starts a new picture, discarded the frames the same
+  call had gathered. They are now returned, and the error is reported on the
+  next call that has no frames. `flush` still drops a pending error.
+- **`ThreadedDecoder` no longer waits up to 20 ms for a result it already
+  has**: with one thread this delayed every picture. The coordinator counted
+  busy workers by finished threads, and a worker sends its result just before
+  its thread finishes. It now counts pictures dispatched but not yet reported
+  and blocks on the next result.
+- **A damaged CABAC motion vector difference no longer overflows**: a long
+  run of ones in the bypass bins of its Exp-Golomb prefix overflowed the
+  value, a panic in builds with overflow checks. Past the bound FFmpeg uses,
+  the slice now ends with `InvalidSyntax` in every build.
+- **Damaged macroblock syntax is rejected instead of decoded into a wrong
+  picture** (a review against FFmpeg's macroblock-layer checks). Each of these
+  now ends the slice with `InvalidSyntax`:
+  - a `ref_idx` past the end of its reference list (CAVLC and CABAC); it was
+    clamped to the last reference;
+  - a CAVLC `mb_skip_run` longer than the picture;
+  - a CABAC `mb_qp_delta` past FFmpeg's bound; it was capped and decoding
+    went on out of step with the bitstream;
+  - a CAVLC `intra_chroma_pred_mode` above 3; it fell back to DC prediction;
+  - an I16x16 macroblock with chroma coefficients in a monochrome stream;
+  - a `run_before` larger than the zeros left (rejected before too, but only
+    once the coefficient position ran out).
+
+### Changed
+- **Fuzzing reaches the macroblock layer**: two new targets,
+  `decode_slice_data` and `decode_threaded`, damage only the slice data of
+  real test streams (22 of them, CAVLC to 4:2:2 and 10-bit), so the
+  parameter sets and headers stay valid; `decode_threaded` decodes with
+  `ThreadedDecoder`. The fuzz workflow now runs daily, gives the decode
+  targets 10 to 15 minutes, and keeps each target's corpus between runs.
+
 ## [0.6.1] - 2026-11-02
 
 ### Fixed

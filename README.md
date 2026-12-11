@@ -169,11 +169,11 @@ needed:
   control channel, and the AVConference media offer.
 - SRTP/SRTCP video over UDP with NACK retransmission, keyframe requests and
   automatic adoption of new encoder streams.
-- H.264 decoding with `rust_h264` (pure Rust), vendored in `vendor/rust_h264` with
-  one addition: Apple's encoder ends P slices after the last coded macroblock,
-  and the uncovered macroblocks are decoded as skipped, as Apple's decoder does.
-  Without this, strict decoders reject those frames and FFmpeg leaves a green
-  strip along the bottom.
+- H.264 decoding with `rust_h264` (pure Rust), vendored in `vendor/rust_h264`
+  (see its `PATCHED.md`). The main addition: Apple's encoder ends P slices after
+  the last coded macroblock, and the uncovered macroblocks are decoded as skipped,
+  as Apple's decoder does. Without this, strict decoders reject those frames and
+  FFmpeg leaves a green strip along the bottom.
 - HEVC decoding with `rust_h265` (pure Rust, multithreaded): Apple's 4:4:4 Range
   Extensions stream, depacketized per RFC 7798. The Mac is offered both codecs and
   usually picks HEVC; screens larger than H.264 allows (a 5K iMac or Studio

@@ -152,7 +152,7 @@ impl App {
                     if !ev.modifiers.shift { this.field_anchor = Some((field, index)); }
                     this.field_cursor = Some((field, index));
                 }
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
@@ -181,7 +181,7 @@ impl App {
                     if focused && caret != anchor {
                         window.paint_quad(fill(Bounds::new(point(bounds.left() + caret.min(anchor) - offset, bounds.top()), size((caret - anchor).abs(), px(20.0))), rgb(ACCENT)));
                     }
-                    line.paint(point(bounds.left() - offset, bounds.top()), px(20.0), window, cx).ok();
+                    line.paint(point(bounds.left() - offset, bounds.top()), px(20.0), gpui::TextAlign::Left, None, window, cx).ok();
                     if focused {
                         window.paint_quad(fill(Bounds::new(point(bounds.left() + caret - offset, bounds.top() + px(2.0)), size(px(1.0), px(16.0))), rgb(ACCENT_DARK)));
                     }
@@ -364,7 +364,7 @@ impl App {
                     .hover(|s| s.bg(rgb(SELECTED)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.st.switch_to(&sid);
-                        window.focus(&this.focus);
+                        window.focus(&this.focus, cx);
                         cx.notify();
                     }))
                     .child(dot(color))
@@ -445,7 +445,7 @@ impl App {
             .child(div().px(px(8.0)).text_color(rgb(MUTED)).flex_none().child(res))
             .child(tool_btn("btn-switch", "").child(svg().path("ui/switch.svg").size(px(16.0)).text_color(rgb(TEXT))).on_click(cx.listener(|this, _, window, cx| {
                 this.st.toggle_view(View::Switcher);
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
                 cx.notify();
             })))
             .when(self.active_session().map_or(false, |s| s.status == Status::Connected && s.virtual_pending.is_some()), |d| {
@@ -820,7 +820,7 @@ impl App {
                         .bg(rgb(if current { SELECTED } else { SURFACE }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.st.switch_to(&sid);
-                            window.focus(&this.focus);
+                            window.focus(&this.focus, cx);
                             cx.notify();
                         }))
                         .child(dot(status_color(&s.status)))
@@ -922,7 +922,7 @@ impl App {
                     .hover(|st| st.border_color(rgb(ACCENT_DARK)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.st.switch_to(&sid);
-                        window.focus(&this.focus);
+                        window.focus(&this.focus, cx);
                         cx.notify();
                     }))
                     .child(div().w_full().h(px(137.0)).bg(rgb(0x000000)).flex().items_center().justify_center().child(match s.tiles.first() {
@@ -1415,8 +1415,8 @@ impl Render for App {
             .min_h_0()
             .relative()
             .bg(rgb(0x000000))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, _| {
-                window.focus(&this.focus);
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus, cx);
                 if let Some(s) = &mut this.shortcuts {
                     s.rearm();
                 }
@@ -1429,7 +1429,7 @@ impl Render for App {
             .on_mouse_up(MouseButton::Right, cx.listener(|this, ev: &MouseUpEvent, _, _| this.pointer(ev.position, Some(4), Some(false))))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.pointer(ev.position, None, None)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths.paths().to_vec(), cx)))
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let (dx, dy) = crate::app::wheel_pixels(ev.delta);
                 if this.scroll_wheel(ev.position, dx, dy, ev.modifiers.shift) {
                     cx.notify();

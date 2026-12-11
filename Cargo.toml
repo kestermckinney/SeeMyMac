@@ -6,7 +6,11 @@ license = "MIT"
 default-run = "see_my_mac"
 
 [dependencies]
-gpui = "0.2.2"
+gpui = "0.3.0"
+# The platform backends (macOS, Windows, Linux), split out of gpui in 0.3. gpui_platform
+# turns the macOS and Linux backends' defaults off: without font-kit macOS draws no text,
+# and without wayland and x11 Linux has no display server.
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 serde = { version = "1.0", features = ["derive"] }
 anyhow = "1.0"
 log = "0.4"
@@ -48,7 +52,6 @@ ironrdp-core = "0.3.1"
 ironrdp-svc = "0.10"
 ironrdp-cliprdr = "0.9"
 ironrdp-rdpdr = "0.9"
-ironrdp-rdpdr-native = "0.9"
 ironrdp-rdpsnd = "0.11.0"
 ironrdp-displaycontrol = "0.10"
 ironrdp-dvc = "0.10.0"
@@ -56,7 +59,8 @@ ironrdp-dvc = "0.10.0"
 ironrdp-egfx = "0.5"
 ironrdp-graphics = "0.11.0"
 ironrdp-input = "0.9.0"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+# aws-lc-rs: rustls deprecated its ring provider (no post-quantum key exchange).
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 x509-cert = "0.3"
 ironrdp-mstsgu = { version = "0.0.1", features = ["rustls"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "io-util", "time"] }
@@ -64,6 +68,10 @@ ironrdp-rail = "0.3"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 # Finds Screen Sharing/VNC and RDP hosts on the local network over Bonjour (src/discover.rs).
 mdns-sd = "0.21"
+
+# RDP drive and printer redirection (src/rdp.rs); Windows has no backend in it.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+ironrdp-rdpdr-native = "0.9"
 
 # Passes system shortcuts (Super, Super+Space) to the Mac on Wayland (src/inhibit.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -74,7 +82,7 @@ wayland-protocols = { version = "0.31", features = ["client", "unstable"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
-windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
@@ -90,6 +98,15 @@ core-graphics = "0.24"
 opt-level = 3
 debug-assertions = false
 overflow-checks = false
+
+[profile.dev.package.gpui]
+# Still optimised, but gpui records the elements' test selectors (debug_selector,
+# which the UI tests look up) only when built with debug assertions.
+debug-assertions = true
+
+[profile.dev.package.gpui-macros]
+# Must match gpui: it expands to items gpui_macros has only with debug assertions.
+debug-assertions = true
 
 [profile.dev]
 opt-level = 0
@@ -109,14 +126,14 @@ panic = "abort"
 codegen-units = 1
 
 [patch.crates-io]
-xattr = { path = "vendor/xattr" }
-# rust_h264 plus a P_Skip fill for Apple's truncated slices (see Decoder::set_fill_truncated_p_slices).
+# rust_h264 from upstream main, plus SeeMyMac's changes (see vendor/rust_h264/PATCHED.md).
 rust_h264 = { path = "vendor/rust_h264" }
-# gpui with a Wayland clipboard read that can't freeze the window (see vendor/gpui/PATCHED.md).
-gpui = { path = "vendor/gpui" }
+# gpui's Linux backend with a Wayland clipboard read that can't freeze the window
+# (see vendor/gpui_platform_linux/PATCHED.md).
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 [dev-dependencies]
-gpui = { version = "0.2.2", features = ["test-support"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
 
 # This allows running the ui_driver tool from the main project
 [[bin]]

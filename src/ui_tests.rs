@@ -115,6 +115,21 @@ fn open_and_login(cx: &mut VisualTestContext, view: &gpui::Entity<App>, id: &'st
     }
 }
 
+/// Use Apple HP's synthetic source (SEEMYMAC_DEMO) until the guard is dropped. The variable is
+/// process-wide and tests run in parallel, so one test at a time holds it.
+fn demo_source() -> impl Drop {
+    static DEMO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Demo(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl Drop for Demo {
+        fn drop(&mut self) {
+            std::env::remove_var("SEEMYMAC_DEMO");
+        }
+    }
+    let guard = DEMO.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("SEEMYMAC_DEMO", "1");
+    Demo(guard)
+}
+
 fn draw(cx: &mut VisualTestContext) {
     let _ = cx.update(|window, cx| window.draw(cx));
 }
@@ -194,6 +209,8 @@ fn empty_state_renders_and_menu_opens_with_shortcut(cx: &mut TestAppContext) {
 #[cfg(not(target_os = "linux"))]
 #[gpui::test]
 fn updates_are_checked_periodically_without_interrupting_a_session(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, _rx) = fake_mac(32, 18, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     let release = || crate::update::CheckResult::Available(crate::update::Release { version: "9.9.9".into(), notes: String::new(), asset_url: "https://example.com/x".into(), asset_name: "x".into() });
@@ -255,6 +272,8 @@ fn linux_update_notice_opens_the_github_project(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn menu_exit_closes_connected_sessions_and_quits(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, _rx) = fake_mac(64, 36, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     open_and_login(cx, &view, "c1");
@@ -465,6 +484,8 @@ fn pull_tab_slides_sideways_and_a_click_still_pins(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn connects_to_server_shows_frame_and_forwards_input(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, rx) = fake_mac(64, 36, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     open_and_login(cx, &view, "c1");
@@ -514,6 +535,8 @@ fn connects_to_server_shows_frame_and_forwards_input(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn clicking_the_remote_picture_sends_mouse_buttons(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, rx) = fake_mac(64, 36, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     open_and_login(cx, &view, "c1");
@@ -536,6 +559,8 @@ fn clicking_the_remote_picture_sends_mouse_buttons(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn mouse_wheel_sends_horizontal_and_vertical_input(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, rx) = fake_mac(64, 36, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     open_and_login(cx, &view, "c1");
@@ -543,7 +568,7 @@ fn mouse_wheel_sends_horizontal_and_vertical_input(cx: &mut TestAppContext) {
     draw(cx);
     let position = view.read_with(cx, |a, _| a.area.get().center());
     for (x, y) in [(1.0, 0.0), (-1.0, 1.0)] {
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position,
             delta: gpui::ScrollDelta::Lines(gpui::point(x, y)),
             ..Default::default()
@@ -568,6 +593,8 @@ fn mouse_wheel_sends_horizontal_and_vertical_input(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn two_monitors_selector_shortcuts_and_both_view(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, _rx) = fake_mac(128, 36, true);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     open_and_login(cx, &view, "c1");
@@ -593,6 +620,8 @@ fn two_monitors_selector_shortcuts_and_both_view(cx: &mut TestAppContext) {
 /// splits the desktop, but only when it spans exactly this desktop's size.
 #[gpui::test]
 fn vnc_uses_the_remembered_display_layout(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, _rx) = fake_mac(128, 36, false);
     let mut store = store_with(Some(port));
     store.get_mut("c1").unwrap().display_layout = vec![[0, 0, 64, 36], [64, 0, 64, 36]];
@@ -607,6 +636,8 @@ fn vnc_uses_the_remembered_display_layout(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn vnc_ignores_a_layout_for_a_different_desktop(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, _rx) = fake_mac(128, 36, false);
     let mut store = store_with(Some(port));
     store.get_mut("c1").unwrap().display_layout = vec![[0, 0, 64, 36], [64, 0, 80, 36]];
@@ -621,6 +652,8 @@ fn vnc_ignores_a_layout_for_a_different_desktop(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn session_shortcuts_switcher_and_fullscreen(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (p1, _r1) = fake_mac(32, 18, false);
     let (p2, _r2) = fake_mac(32, 18, false);
     let mut store = store_with(Some(p1));
@@ -663,6 +696,8 @@ fn session_shortcuts_switcher_and_fullscreen(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn failed_connection_shows_error_state_and_rdp_connects_like_the_others(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     // Port 1 on localhost: refused.
     let mut store = store_with(None);
     let mut rdp = Connection::blank("c9".into());
@@ -723,6 +758,8 @@ fn quick_connect_creates_recent_for_unknown_host(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn submitted_login_is_used_for_the_connection(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, _rx) = fake_mac(32, 18, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     cx.update(|window, cx| view.update(cx, |a, cx| a.open_connection("c1", window, cx)));
@@ -780,7 +817,9 @@ fn vault_password_is_saved_from_dialog_and_used_silently(cx: &mut TestAppContext
 /// synthetic source (SEEMYMAC_DEMO) so no Mac is required.
 #[gpui::test]
 fn apple_hp_session_streams_from_the_synthetic_source(cx: &mut TestAppContext) {
-    std::env::set_var("SEEMYMAC_DEMO", "1");
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
+    let _demo = demo_source();
     let mut store = Store::load(None);
     let mut c = Connection::blank("hp1".into());
     c.name = "Demo Mac".into();
@@ -792,7 +831,6 @@ fn apple_hp_session_streams_from_the_synthetic_source(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
     open_and_login(cx, &view, "hp1");
     tick_until(cx, &view, "HP frame", |a| a.sessions["hp1"].status == Status::Connected && !a.sessions["hp1"].tiles.is_empty());
-    std::env::remove_var("SEEMYMAC_DEMO");
     assert_eq!(view.read_with(cx, |a, _| a.sessions["hp1"].size), (1920, 1080));
     draw(cx);
     // Pointer and keys are accepted without error; closing stops the session.
@@ -807,7 +845,9 @@ fn apple_hp_session_streams_from_the_synthetic_source(cx: &mut TestAppContext) {
 /// source plays the Mac (display 2's picture is tinted green).
 #[gpui::test]
 fn apple_hp_two_virtual_displays_are_live_monitors(cx: &mut TestAppContext) {
-    std::env::set_var("SEEMYMAC_DEMO", "1");
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
+    let _demo = demo_source();
     let mut store = Store::load(None);
     let mut c = Connection::blank("hp2".into());
     c.host = "two-displays.invalid".into();
@@ -819,7 +859,6 @@ fn apple_hp_two_virtual_displays_are_live_monitors(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
     open_and_login(cx, &view, "hp2");
     tick_until(cx, &view, "HP picture", |a| a.sessions["hp2"].status == Status::Connected && !a.sessions["hp2"].tiles.is_empty());
-    std::env::remove_var("SEEMYMAC_DEMO");
     view.update(cx, |a, _| a.st.pinned = true);
     assert_eq!(view.read_with(cx, |a, _| a.sessions["hp2"].monitors), 1);
     cx.simulate_keystrokes("ctrl-alt-v");
@@ -840,7 +879,9 @@ fn apple_hp_two_virtual_displays_are_live_monitors(cx: &mut TestAppContext) {
 /// With one virtual display there is no second stream: a single monitor.
 #[gpui::test]
 fn apple_hp_one_virtual_display_is_one_monitor(cx: &mut TestAppContext) {
-    std::env::set_var("SEEMYMAC_DEMO", "1");
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
+    let _demo = demo_source();
     let mut store = Store::load(None);
     let mut c = Connection::blank("hp3".into());
     c.host = "two-displays.invalid".into();
@@ -851,7 +892,6 @@ fn apple_hp_one_virtual_display_is_one_monitor(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
     open_and_login(cx, &view, "hp3");
     tick_until(cx, &view, "HP picture", |a| !a.sessions["hp3"].tiles.is_empty());
-    std::env::remove_var("SEEMYMAC_DEMO");
     assert!(view.read_with(cx, |a, _| a.sessions["hp3"].handle.as_ref().unwrap().fb2.is_none()));
     cx.simulate_keystrokes("ctrl-alt-v");
     for _ in 0..10 {
@@ -865,7 +905,9 @@ fn apple_hp_one_virtual_display_is_one_monitor(cx: &mut TestAppContext) {
 /// Keep the login window visible until the user chooses the virtual display.
 #[gpui::test]
 fn apple_hp_virtual_display_waits_for_user_after_login(cx: &mut TestAppContext) {
-    std::env::set_var("SEEMYMAC_DEMO", "1");
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
+    let _demo = demo_source();
     let mut store = Store::load(None);
     let mut c = Connection::blank("hpv".into());
     c.host = "demo.invalid".into();
@@ -875,7 +917,6 @@ fn apple_hp_virtual_display_waits_for_user_after_login(cx: &mut TestAppContext) 
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
     open_and_login(cx, &view, "hpv");
     tick_until(cx, &view, "HP frame", |a| a.sessions["hpv"].status == Status::Connected && !a.sessions["hpv"].tiles.is_empty());
-    std::env::remove_var("SEEMYMAC_DEMO");
     assert!(view.read_with(cx, |a, _| a.sessions["hpv"].virtual_pending.is_some() && !a.sessions["hpv"].on_virtual));
     draw(cx);
     assert!(cx.debug_bounds("virtual-banner").is_some(), "offer switching after the Mac is unlocked");
@@ -957,6 +998,8 @@ fn every_overlay_is_painted_with_a_real_size(cx: &mut TestAppContext) {
 /// new password typed there with "Save password" ticked lands in the vault.
 #[gpui::test]
 fn rejected_login_asks_again_and_saves_the_new_password(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -1050,6 +1093,8 @@ fn manager_edits_duplicates_favorites_and_deletes_with_confirmation(cx: &mut Tes
 
 #[gpui::test]
 fn deleting_an_open_connection_closes_its_session_and_forgets_its_password(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, _rx) = fake_mac(32, 18, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     open_and_login(cx, &view, "c1");
@@ -1093,6 +1138,8 @@ fn settings_drive_new_connection_defaults_and_persist(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn apple_hp_settings_check_the_built_in_decoder(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (view, cx) = cx.add_window_view(|window, cx| App::new(Store::load(None), None, window, cx));
     cx.simulate_keystrokes("ctrl-,");
     view.update(cx, |a, _| a.settings_tab = crate::app::SettingsTab::AppleHp);
@@ -1106,6 +1153,8 @@ fn apple_hp_settings_check_the_built_in_decoder(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn command_key_setting_swaps_modifiers_sent_to_the_mac(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, rx) = fake_mac(32, 18, false);
     let mut settings = crate::settings::Settings::default();
     settings.command_key = crate::settings::CommandKey::CtrlIsCommand;
@@ -1134,6 +1183,8 @@ fn command_key_setting_swaps_modifiers_sent_to_the_mac(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn held_modifiers_from_key_events_reach_the_server(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, Modifiers};
 
     let (port, rx) = fake_mac(32, 18, false);
@@ -1145,7 +1196,7 @@ fn held_modifiers_from_key_events_reach_the_server(cx: &mut TestAppContext) {
     // A modifier can already be held when the remote view first receives input.
     let modifiers = Modifiers { shift: true, control: true, ..Default::default() };
     let key = Keystroke { modifiers, key: "left".into(), key_char: None };
-    cx.simulate_event(KeyDownEvent { keystroke: key, is_held: false });
+    cx.simulate_event(KeyDownEvent { keystroke: key, is_held: false, prefer_character_input: false });
     cx.simulate_event(KeyUpEvent {
         keystroke: Keystroke { modifiers: Modifiers::default(), key: "left".into(), key_char: None },
     });
@@ -1169,6 +1220,8 @@ fn held_modifiers_from_key_events_reach_the_server(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn cmd_space_combo_reaches_the_mac_as_command_space(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, rx) = fake_mac(32, 18, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     open_and_login(cx, &view, "c1");
@@ -1265,7 +1318,7 @@ fn live_apple_hp_typing_reaches_the_mac(cx: &mut TestAppContext) {
             cx.simulate_event(ModifiersChangedEvent { modifiers: mods, capslock: Default::default() });
         }
         let ks = Keystroke { modifiers: mods, key: base, key_char: Some(ch.to_string()) };
-        cx.simulate_event(KeyDownEvent { keystroke: ks.clone(), is_held: false });
+        cx.simulate_event(KeyDownEvent { keystroke: ks.clone(), is_held: false, prefer_character_input: false });
         cx.simulate_event(KeyUpEvent { keystroke: ks });
         if shifted {
             cx.simulate_event(ModifiersChangedEvent { modifiers: Modifiers::default(), capslock: Default::default() });
@@ -1327,7 +1380,7 @@ fn live_apple_hp_typing_reaches_the_mac(cx: &mut TestAppContext) {
             }),
             "key" => {
                 let ks = Keystroke { modifiers: Modifiers::default(), key: arg.to_string(), key_char: None };
-                cx.simulate_event(KeyDownEvent { keystroke: ks.clone(), is_held: false });
+                cx.simulate_event(KeyDownEvent { keystroke: ks.clone(), is_held: false, prefer_character_input: false });
                 cx.simulate_event(KeyUpEvent { keystroke: ks });
             }
             "wait" => pump(cx, arg.parse().unwrap()),
@@ -1394,6 +1447,8 @@ fn live_apple_hp_typing_reaches_the_mac(cx: &mut TestAppContext) {
 /// character survives) once, not again on every poll.
 #[gpui::test]
 fn local_clipboard_text_is_sent_to_the_session_once(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     use crate::hp::clipboard::{text, MSG_SEND};
     let (port, rx) = fake_mac(64, 36, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
@@ -1483,6 +1538,8 @@ fn shortcuts_can_be_recorded_turned_off_and_reset(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn command_is_ctrl_for_windows_sessions(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     let (port, rx) = fake_mac(32, 18, false);
     let mut settings = crate::settings::Settings::default();
     settings.windows_keys = crate::settings::WindowsKeys::CommandIsCtrl;
@@ -1517,6 +1574,8 @@ fn command_is_ctrl_for_windows_sessions(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn pull_tab_position_is_kept_with_the_connection(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
     use gpui::{point, px, Modifiers, MouseButton};
     let (port, _rx) = fake_mac(64, 36, false);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));

@@ -2,12 +2,12 @@
 // Debug builds keep the console for log output.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use gpui::{prelude::*, px, size, Application, Bounds, SharedString, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions};
+use gpui::{prelude::*, px, size, Bounds, SharedString, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions};
 use see_my_mac::{app::App, model::Store, settings::Settings};
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("see_my_mac=info")).format_timestamp_millis().init();
-    Application::new().with_assets(see_my_mac::view::Assets).run(|cx: &mut gpui::App| {
+    gpui_platform::application().with_assets(see_my_mac::view::Assets).run(|cx: &mut gpui::App| {
         let store = Store::load(Store::default_path());
         let settings = Settings::load(Settings::default_path());
         // Prefer the design's Inter font when installed; otherwise the system default.
@@ -19,7 +19,7 @@ fn main() {
             .map(SharedString::from);
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let native_frame = see_my_mac::view::NATIVE_FRAME;
-        let opened = cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // macOS and Windows use the native frame; Linux draws a GNOME-style client-side header bar.
@@ -40,14 +40,18 @@ fn main() {
                 })
             },
         );
-        match opened {
-            Ok(main) => see_my_mac::menus::install(main, cx),
+        // gpui opens the window from a task.
+        cx.spawn(async move |cx| match opening.await {
+            Ok(main) => cx.update(|cx| {
+                see_my_mac::menus::install(main, cx);
+                cx.activate(true);
+            }),
             Err(e) => {
                 eprintln!("SeeMyMac could not open its window: {e:#}");
                 std::process::exit(1);
             }
-        }
-        cx.activate(true);
+        })
+        .detach();
     });
 }
 

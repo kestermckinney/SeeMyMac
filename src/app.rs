@@ -334,7 +334,7 @@ impl App {
 
     pub fn with_settings(store: Store, settings: Settings, font: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let (wake, woken) = async_channel::bounded::<()>(1);
         let mut app = Self {
             wake,
@@ -400,7 +400,10 @@ impl App {
                 let _ = woken.recv().await;
             })
             .await;
-            if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
+            // Always in this (the main) window: `update_in` would use the window that last drew
+            // the app, which is a spanning window once one is open.
+            let ticked = cx.update(|window, cx| this.update(cx, |this, cx| this.tick(window, cx)));
+            if !matches!(ticked, Ok(Ok(()))) {
                 break;
             }
         }));
@@ -474,7 +477,7 @@ impl App {
                 window.toggle_fullscreen();
             }
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -595,7 +598,7 @@ impl App {
         if self.st.no_sessions() && self.st.full == false && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -921,7 +924,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::PwPass;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -965,7 +968,7 @@ impl App {
             s.attempts = 0;
         }
         self.start_connect(&p.conn_id);
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -978,7 +981,7 @@ impl App {
         if let Some(id) = abandoned {
             self.close_session(&id, window, cx);
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1011,7 +1014,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::GetPath;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1037,7 +1040,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1049,7 +1052,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = if self.st.view == View::Menu { Field::Quick } else { Field::None };
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1069,7 +1072,7 @@ impl App {
             View::GetFile => self.get_file = None,
             View::Dialog => {
                 self.leave_dialog();
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
                 cx.notify();
                 return;
             }
@@ -1082,7 +1085,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1128,7 +1131,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::Name;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1142,7 +1145,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::Name;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1195,7 +1198,7 @@ impl App {
         if connect {
             self.open_connection(&id, window, cx);
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1208,7 +1211,7 @@ impl App {
         self.store.delete(&id);
         self.persist();
         self.leave_dialog();
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1219,14 +1222,14 @@ impl App {
         }
         self.pick = None;
         self.discover = Some((self.discover_start)());
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     /// Close the search window (stopping the search), back to the connection dialog.
     pub fn close_discovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.discover = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1296,7 +1299,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::Manage;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1338,7 +1341,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1436,7 +1439,7 @@ impl App {
             _ => self.update = UpdateStatus::Idle,
         }
         self.st.close_overlay();
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1498,7 +1501,7 @@ impl App {
         let in_the_way = !self.update_manual && self.st.active.is_some();
         if matches!(self.update, UpdateStatus::Available(_) | UpdateStatus::GitHubNotice(_)) && !in_the_way && self.st.view != View::Update && (self.st.view == View::Idle || self.st.view == View::About) {
             self.st.set_view(View::Update);
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             changed = true;
         }
         changed
@@ -1509,7 +1512,7 @@ impl App {
         self.field_cursor = None;
         self.field_anchor = None;
         self.field = Field::None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1805,7 +1808,7 @@ impl App {
                 self.pan_by(dx, dy);
             }
         }
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
         true
     }
@@ -2177,15 +2180,16 @@ impl App {
             let _ = h.update(cx, |_, w, _| w.remove_window());
         }
         // A new window draws as soon as it opens, and its picture is read from this app, so
-        // it must open after the current update has finished (not inside it).
+        // it must open after the current update has finished (not inside it): gpui opens
+        // each window from a task.
         self.span_opening = true;
         let app = cx.entity();
         let main = window.window_handle();
         let sizes = self.local_displays.clone();
-        let displays: Vec<_> = wanted.iter().map(|i| (*i, displays[*i], sizes[*i])).collect();
-        cx.defer(move |cx| {
-            let mut handles = vec![];
-            for (i, id, r) in displays {
+        let opening: Vec<_> = wanted
+            .iter()
+            .map(|&i| {
+                let (id, r) = (displays[i], sizes[i]);
                 let app = app.clone();
                 let options = gpui::WindowOptions {
                     window_bounds: Some(gpui::WindowBounds::Fullscreen(Bounds::new(point(px(0.0), px(0.0)), size(px(r.w as f32), px(r.h as f32))))),
@@ -2196,17 +2200,24 @@ impl App {
                     display_id: Some(id),
                     ..Default::default()
                 };
-                match cx.open_window(options, move |w, cx| cx.new(|cx| crate::span::SpanScreen::new(app, main, i, w, cx))) {
+                (i, cx.open_window(options, move |w, cx| cx.new(|cx| crate::span::SpanScreen::new(app, main, i, w, cx))))
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let mut handles = vec![];
+            for (i, opened) in opening {
+                match opened.await {
                     Ok(h) => handles.push((AnyWindowHandle::from(h), Instant::now(), 0)),
                     Err(e) => log::warn!("could not open a window for monitor {}: {e:#}", i + 1),
                 }
             }
             let _ = main.update(cx, |_, w, _| w.activate_window());
-            app.update(cx, |a, _| {
+            let _ = this.update(cx, |a, _| {
                 a.span_windows = handles;
                 a.span_opening = false;
             });
-        });
+        })
+        .detach();
     }
 
     // ----- window state -----------------------------------------------------
@@ -2511,7 +2522,7 @@ fn local_displays(cx: &gpui::App) -> Vec<(DisplayId, rdp::MonitorRect)> {
             let r = rdp::MonitorRect { x: f32::from(b.origin.x) as i32, y: f32::from(b.origin.y) as i32, w: f32::from(b.size.width) as u32, h: f32::from(b.size.height) as u32 };
             #[cfg(target_os = "macos")]
             let r = {
-                let g = core_graphics::display::CGDisplay::new(u32::from(d.id())).bounds();
+                let g = core_graphics::display::CGDisplay::new(u64::from(d.id()) as u32).bounds();
                 rdp::MonitorRect { x: g.origin.x as i32, y: g.origin.y as i32, ..r }
             };
             (d.id(), r)

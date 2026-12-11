@@ -39,6 +39,9 @@ if (-not (Test-Path $cargo)) {
     Invoke-Checked 'rustup-init' { & $init -y --profile minimal --default-toolchain stable }
 }
 $env:Path = "$(Join-Path $env:USERPROFILE '.cargo\bin');$env:Path"
+# gpui needs a recent stable Rust (1.100 or newer); the runner's own may be older.
+Invoke-Checked 'rustup update' { & rustup update stable --no-self-update }
+Invoke-Checked 'rustup default' { & rustup default stable }
 
 & (Join-Path $root 'tools\build-installers.ps1')
 $exe = Join-Path $root "target\installers\SeeMyMac-$version-setup.exe"

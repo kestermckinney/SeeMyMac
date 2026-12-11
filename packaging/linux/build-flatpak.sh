@@ -174,6 +174,9 @@ cmd_sources() {
     [ -f "$gen" ] || curl -fsSL -o "$gen" https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
     echo "==> Generating $SOURCES_FILE from Cargo.lock..."
     "$venv/bin/python" "$gen" "$PROJECT_DIR/Cargo.lock" -o "$SOURCES_FILE"
+    # The generator still names Cargo's config file `config`, which Cargo warns is
+    # deprecated in favour of `config.toml`.
+    sed -i.bak 's/"dest-filename": "config"$/"dest-filename": "config.toml"/' "$SOURCES_FILE" && rm -f "$SOURCES_FILE.bak"
 }
 
 cmd_lint() {

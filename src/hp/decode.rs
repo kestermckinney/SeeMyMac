@@ -128,6 +128,9 @@ impl AvcDecoder {
             let mut d = ThreadedDecoder::new(decode_threads());
             d.set_fill_truncated_p_slices(true);
             d.set_low_delay(true);
+            // A damaged picture is an error (so the Mac is asked for a keyframe), not
+            // a picture shown with its undecoded part missing.
+            d.set_report_damaged_pictures(true);
             for p in [sps, pps] {
                 let n = nal_unit(p, 0).ok_or_else(|| anyhow::anyhow!("bad parameter set"))?;
                 d.decode_nal(&n).map_err(|e| anyhow::anyhow!("H.264 parameter set rejected: {e:?}"))?;
@@ -166,10 +169,16 @@ impl AvcDecoder {
         let r = dec.decode_nal(&unit);
         // Each access unit is a single slice: start decoding it now.
         dec.end_picture();
-        let ready = r.and_then(|mut v| dec.poll().map(|w| {
-            v.extend(w);
-            v
-        }));
+        // Frames that finished come back with any error, which `decode_nal` may also
+        // have deferred to here.
+        let (finished, err) = dec.poll();
+        let ready = match (r, err) {
+            (Ok(mut v), None) => {
+                v.extend(finished);
+                Ok(v)
+            }
+            (Err(e), _) | (Ok(_), Some(e)) => Err(e),
+        };
         if ready.is_ok() {
             self.await_key = false;
         }
@@ -190,7 +199,10 @@ impl AvcDecoder {
     /// Return the newest picture that finished since the last call, if any.
     pub fn poll(&mut self, bgra: &mut Vec<u8>) -> Result<Option<Picture>> {
         let Some(dec) = self.dec.as_mut() else { return Ok(None) };
-        let ready = dec.poll();
+        let ready = match dec.poll() {
+            (frames, None) => Ok(frames),
+            (_, Some(e)) => Err(e),
+        };
         self.output(ready, bgra)
     }
 

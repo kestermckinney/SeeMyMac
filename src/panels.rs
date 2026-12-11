@@ -333,7 +333,7 @@ impl App {
                     this.recording = if this.recording == Some(action) { None } else { Some(action) };
                     this.shortcut_note = None;
                     this.field = Field::None;
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 }));
             let reset = (!keys.is_default(action)).then(|| {

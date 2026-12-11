@@ -108,7 +108,12 @@ impl BitstreamReader {
     /// When max > 1, reads a standard ue(v).
     pub fn read_te(&mut self, max: u32) -> Result<u32, &'static str> {
         if max > 1 {
-            self.read_ue()
+            // te(v) ranges over 0..=max (spec 7.4.5.1: ref_idx below
+            // num_ref_idx_active)
+            match self.read_ue()? {
+                v if v > max => Err("te(v) value out of range"),
+                v => Ok(v),
+            }
         } else {
             // Spec 9.1: value = 1 - bit
             Ok(1 - self.read_bit()? as u32)
@@ -207,75 +212,6 @@ impl BitstreamReader {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_read_bits() {
-        let data = [0b1010_0011, 0b1100_0000];
-        let mut r = BitstreamReader::new(&data);
-        assert_eq!(r.read_bits(4).unwrap(), 0b1010);
-        assert_eq!(r.read_bits(4).unwrap(), 0b0011);
-        assert_eq!(r.read_bits(2).unwrap(), 0b11);
-    }
-
-    #[test]
-    fn test_read_ue() {
-        // ue(0) = 1 -> code 0
-        // ue(1) = 010 -> code 1
-        // ue(2) = 011 -> code 2
-        // ue(3) = 00100 -> code 3
-        // Bit pattern: 1 010 011 00100 = 1010 0110 0100 = 0xA64
-        let data = [0xA6, 0x40];
-        let mut r = BitstreamReader::new(&data);
-        assert_eq!(r.read_ue().unwrap(), 0);
-        assert_eq!(r.read_ue().unwrap(), 1);
-        assert_eq!(r.read_ue().unwrap(), 2);
-        assert_eq!(r.read_ue().unwrap(), 3);
-    }
-
-    #[test]
-    fn test_read_se() {
-        // se mapping: code 0->0, 1->1, 2->-1, 3->2, 4->-2
-        // ue values:   0       1       2       3       4
-        // bits:        1      010     011    00100   00101
-        // Combined: 1 010 011 00100 00101 = 1010 0110 0100 0010 1
-        let data = [0xA6, 0x42, 0x80];
-        let mut r = BitstreamReader::new(&data);
-        assert_eq!(r.read_se().unwrap(), 0);
-        assert_eq!(r.read_se().unwrap(), 1);
-        assert_eq!(r.read_se().unwrap(), -1);
-        assert_eq!(r.read_se().unwrap(), 2);
-        assert_eq!(r.read_se().unwrap(), -2);
-    }
-
-    #[test]
-    fn test_padding_allows_overread() {
-        // After reading all real data, reads return 0 (from padding) rather than panicking
-        let data = [0xFF];
-        let mut r = BitstreamReader::new(&data);
-        assert_eq!(r.bits_remaining(), 8);
-        assert_eq!(r.read_bits(8).unwrap(), 0xFF);
-        assert_eq!(r.bits_remaining(), 0);
-        // Reading into padding returns 0 bits without panic
-        assert_eq!(r.read_bits(8).unwrap(), 0);
-    }
-
-    /// Fuzz regression: reading far past the buffer must return Err, not panic.
-    #[test]
-    fn test_read_past_buffer_returns_err() {
-        let data = [0xAB; 4]; // 4 bytes = 32 bits
-        let mut r = BitstreamReader::new(&data);
-        // Read the actual data + padding (128 bytes = 1024 bits)
-        for _ in 0..(4 + 128) * 8 {
-            let _ = r.read_bit(); // may be Ok or Err
-        }
-        // Now we're past the padded buffer — must return Err, not panic
-        assert!(r.read_bit().is_err());
-    }
-}
-
 /// MSB-first bit writer for building parameter sets and slice headers in
 /// tests (no emulation prevention: the result is RBSP).
 #[cfg(test)]
@@ -337,5 +273,85 @@ impl BitWriter {
             self.u(1, 0);
         }
         core::mem::take(&mut self.bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_bits() {
+        let data = [0b1010_0011, 0b1100_0000];
+        let mut r = BitstreamReader::new(&data);
+        assert_eq!(r.read_bits(4).unwrap(), 0b1010);
+        assert_eq!(r.read_bits(4).unwrap(), 0b0011);
+        assert_eq!(r.read_bits(2).unwrap(), 0b11);
+    }
+
+    /// te(v) above its maximum (a ref_idx past the list) is an error.
+    #[test]
+    fn test_read_te_range() {
+        let data = BitWriter::default().ue(3).ue(4).u(1, 1).finish();
+        let mut r = BitstreamReader::new(&data);
+        assert_eq!(r.read_te(3), Ok(3));
+        assert!(r.read_te(3).is_err());
+        // max 1 is a single inverted bit
+        assert_eq!(r.read_te(1), Ok(0));
+    }
+
+    #[test]
+    fn test_read_ue() {
+        // ue(0) = 1 -> code 0
+        // ue(1) = 010 -> code 1
+        // ue(2) = 011 -> code 2
+        // ue(3) = 00100 -> code 3
+        // Bit pattern: 1 010 011 00100 = 1010 0110 0100 = 0xA64
+        let data = [0xA6, 0x40];
+        let mut r = BitstreamReader::new(&data);
+        assert_eq!(r.read_ue().unwrap(), 0);
+        assert_eq!(r.read_ue().unwrap(), 1);
+        assert_eq!(r.read_ue().unwrap(), 2);
+        assert_eq!(r.read_ue().unwrap(), 3);
+    }
+
+    #[test]
+    fn test_read_se() {
+        // se mapping: code 0->0, 1->1, 2->-1, 3->2, 4->-2
+        // ue values:   0       1       2       3       4
+        // bits:        1      010     011    00100   00101
+        // Combined: 1 010 011 00100 00101 = 1010 0110 0100 0010 1
+        let data = [0xA6, 0x42, 0x80];
+        let mut r = BitstreamReader::new(&data);
+        assert_eq!(r.read_se().unwrap(), 0);
+        assert_eq!(r.read_se().unwrap(), 1);
+        assert_eq!(r.read_se().unwrap(), -1);
+        assert_eq!(r.read_se().unwrap(), 2);
+        assert_eq!(r.read_se().unwrap(), -2);
+    }
+
+    #[test]
+    fn test_padding_allows_overread() {
+        // After reading all real data, reads return 0 (from padding) rather than panicking
+        let data = [0xFF];
+        let mut r = BitstreamReader::new(&data);
+        assert_eq!(r.bits_remaining(), 8);
+        assert_eq!(r.read_bits(8).unwrap(), 0xFF);
+        assert_eq!(r.bits_remaining(), 0);
+        // Reading into padding returns 0 bits without panic
+        assert_eq!(r.read_bits(8).unwrap(), 0);
+    }
+
+    /// Fuzz regression: reading far past the buffer must return Err, not panic.
+    #[test]
+    fn test_read_past_buffer_returns_err() {
+        let data = [0xAB; 4]; // 4 bytes = 32 bits
+        let mut r = BitstreamReader::new(&data);
+        // Read the actual data + padding (128 bytes = 1024 bits)
+        for _ in 0..(4 + 128) * 8 {
+            let _ = r.read_bit(); // may be Ok or Err
+        }
+        // Now we're past the padded buffer — must return Err, not panic
+        assert!(r.read_bit().is_err());
     }
 }

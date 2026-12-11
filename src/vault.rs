@@ -31,23 +31,27 @@ pub fn delete(id: &str) {
     }
 }
 
+// Tests use an in-memory vault, one per thread: tests run in parallel and many use the same
+// connection IDs, and each test's app runs on that test's thread.
 #[cfg(test)]
-static MEM: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static MEM: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 #[cfg(test)]
 pub fn get(id: &str) -> Result<Option<String>, String> {
     let _ = SERVICE;
-    Ok(MEM.lock().unwrap().iter().find(|(k, _)| k == id).map(|(_, v)| v.clone()))
+    Ok(MEM.with_borrow(|m| m.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())))
 }
 
 #[cfg(test)]
 pub fn set(id: &str, password: &str) -> Result<(), String> {
     delete(id);
-    MEM.lock().unwrap().push((id.to_string(), password.to_string()));
+    MEM.with_borrow_mut(|m| m.push((id.to_string(), password.to_string())));
     Ok(())
 }
 
 #[cfg(test)]
 pub fn delete(id: &str) {
-    MEM.lock().unwrap().retain(|(k, _)| k != id);
+    MEM.with_borrow_mut(|m| m.retain(|(k, _)| k != id));
 }

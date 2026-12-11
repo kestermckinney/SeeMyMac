@@ -107,15 +107,15 @@ pub fn install(main: WindowHandle<App>, cx: &mut gpui::App) {
             app.close_session(&id, w, cx);
         }
     });
-    on(main, cx, |_: &NextSession, app, w, _| {
+    on(main, cx, |_: &NextSession, app, w, cx| {
         app.st.switch_next();
-        w.focus(&app.focus);
+        w.focus(&app.focus, cx);
     });
-    on(main, cx, |_: &ShowSwitcher, app, w, _| {
+    on(main, cx, |_: &ShowSwitcher, app, w, cx| {
         if app.st.view != View::Switcher {
             app.st.toggle_view(View::Switcher);
         }
-        w.focus(&app.focus);
+        w.focus(&app.focus, cx);
     });
     on(main, cx, |_: &UseVirtualDisplay, app, _, cx| app.use_virtual_display(cx));
     on(main, cx, |a: &SendKeys, app, _, _| app.send_key_combo(a.index));
@@ -210,6 +210,7 @@ fn build(app: &App) -> Vec<Menu> {
         conn_items.push(MenuItem::submenu(Menu {
             name: "Open".into(),
             items: app.store.connections.iter().map(|c| MenuItem::action(mark(app.st.is_open(&c.id), c.display_name()), OpenConnection { id: c.id.clone() })).collect(),
+            disabled: false,
         }));
     }
     conn_items.push(MenuItem::separator());
@@ -241,6 +242,7 @@ fn build(app: &App) -> Vec<Menu> {
         session_items.push(MenuItem::submenu(Menu {
             name: "Scaling".into(),
             items: Scaling::ALL.iter().enumerate().map(|(i, v)| MenuItem::action(mark(s.scaling == *v, v.label()), SetScaling { index: i })).collect(),
+            disabled: false,
         }));
         if s.virtual_pending.is_some() {
             session_items.push(MenuItem::action("Use Virtual Display", UseVirtualDisplay));
@@ -273,11 +275,12 @@ fn build(app: &App) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Quit SeeMyMac", Quit),
             ],
+            disabled: false,
         },
-        Menu { name: "Connection".into(), items: conn_items },
+        Menu { name: "Connection".into(), items: conn_items, disabled: false },
         // Not "View": AppKit adds its own full-screen item to a menu with that name.
-        Menu { name: "Session".into(), items: session_items },
-        Menu { name: "Keys".into(), items: keys },
-        Menu { name: "Window".into(), items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)] },
+        Menu { name: "Session".into(), items: session_items, disabled: false },
+        Menu { name: "Keys".into(), items: keys, disabled: false },
+        Menu { name: "Window".into(), items: vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)], disabled: false },
     ]
 }

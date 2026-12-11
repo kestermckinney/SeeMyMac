@@ -33,6 +33,7 @@ This is a Rust project using Cargo:
 
 - **Input format:** Both Annex B (start code delimited) and AVCC (length-prefixed, MP4/MKV) are supported via `parse_annex_b` and `parse_avcc`/`parse_avcc_config` in `src/nal.rs`. The decoder itself accepts `NalUnit` values; the choice of parser determines the input format.
 - **Streaming API:** The decoder API is streaming — callers feed NAL units incrementally and receive decoded frames as they become available. No requirement to buffer an entire stream upfront.
+- **Malformed input:** every value read from the bitstream is checked against its spec range (7.4) where it is parsed, and every loop over bitstream bits or bins has an upper bound. FFmpeg's `AVERROR_INVALIDDATA` checks in `libavcodec/h264_*.c` are the reference list; out-of-range values return `DecodeError::InvalidSyntax` rather than being clamped.
 - **Performance:** The decoder should be fast. Prefer efficient algorithms, minimize allocations, and avoid unnecessary copies. Performance relative to ffmpeg's software decoder is a key benchmark.
 
 ## Code Structure
@@ -62,7 +63,7 @@ The crate exposes a minimal surface area:
 
 - `decoder::Decoder` — low-level streaming decoder; `decode_nal` returns one frame at a time in **decode order**.
 - `decoder::OrderedDecoder` — wraps `Decoder` with a built-in reorder buffer; `decode_nal` returns 0+ frames in **display order** (sorted by `(gop_id, pic_order_cnt)`). Recommended for most users — handles GOP tracking and the IDR-count timing pitfall internally. It is generic as `OrderedDecoder<M = ()>`; `decode_nal_with_meta`/`flush_with_meta` return `(Frame, M)` pairs so callers can carry per-picture metadata such as PTS timestamps through B-frame reordering; `OrderedDecoder<()>` has plain `decode_nal`/`flush`.
-- `threading::ThreadedDecoder` (`std` feature) — same `decode_nal`/`flush` surface as `OrderedDecoder<()>`, decodes pictures on worker threads, output byte-identical to `OrderedDecoder`. Reference reads wait per row: luma/chroma MC (`luma_mc_stride`, `chroma_mc` taking a `ChromaRef`) wait for the rows they read, direct mode waits for the whole co-located picture via `DecodedPicture::motion()`. New reference-plane reads must go through these accessors (`luma()`, `chroma()` return only published rows).
+- `threading::ThreadedDecoder` (`std` feature) — same `decode_nal`/`flush` surface as `OrderedDecoder<()>`, decodes pictures on worker threads, output byte-identical to `OrderedDecoder`. Generic as `ThreadedDecoder<M = ()>` with `decode_nal_with_meta`/`flush_with_meta` returning the same `(Frame, M)` pairs as `OrderedDecoder<M>`; the metadata stays with the picture on the coordinator (a held first field keeps its own, and a field pair takes the first field's) and never reaches a worker, so `M` needs no `Send`. Reference reads wait per row: luma/chroma MC (`luma_mc_stride`, `chroma_mc` taking a `ChromaRef`) wait for the rows they read, direct mode waits for the whole co-located picture via `DecodedPicture::motion()`. New reference-plane reads must go through these accessors (`luma()`, `chroma()` return only published rows).
 - `decoder::Frame` — decoded YUV frame with `y`/`u`/`v` planes, `width`, `height`, `pic_order_cnt`, `chroma_format` (`ChromaFormat::Yuv420` or `Yuv422`; `chroma_width()`/`chroma_height()` give the U/V plane size), `bit_depth` (8 or 10; at 10 bits the planes hold 2 bytes per sample, little-endian; `bytes_per_sample()`/`sample()` read either).
 - `nal::parse_annex_b` — parser for start-code delimited bitstreams.
 - `nal::parse_avcc` + `nal::parse_avcc_config` + `nal::AvccConfig` — parser for length-prefixed bitstreams from MP4/MKV containers.
@@ -222,7 +223,7 @@ Baseline, Main, High, High 10 and High 4:2:2 profile 8- and 10-bit 4:2:0, 4:2:2 
   prediction in all code paths (CABAC I-slice, CABAC intra-in-P/B, CAVLC I-slice,
   CAVLC intra-in-P/B)
 - CAVLC `compute_nc` checks slice boundaries for cross-MB nC derivation
-- CAVLC continuation slice error recovery: backup/restore of `PictureState`
+- Slice error recovery: a slice that fails in its macroblock layer keeps the MBs decoded before the error (`run_slice` returns them in `SliceFailure`, as FFmpeg keeps them), and the picture is output; `Decoder::decode_nal` reports only errors that leave no picture. MBs no slice decoded keep `mb_slice_id` `MB_NOT_DECODED`: they are unavailable as neighbours and are not deblocked, as FFmpeg filters only the MBs it decodes. No per-slice copy of `PictureState`, so many-slice pictures cost no more than one slice
 
 **MBAFF (Macroblock-Adaptive Frame-Field)** (`src/decoder.rs`, `src/mv_pred.rs`, `src/neighbor.rs`, `src/deblock.rs`, `src/inter_pred.rs`)
 - Slice header: `field_pic_flag`, `bottom_field_flag`, `mbaff_frame_flag` parsing
@@ -278,6 +279,7 @@ Baseline, Main, High, High 10 and High 4:2:2 profile 8- and 10-bit 4:2:0, 4:2:2 
   CAVLC, CABAC, MBAFF, monochrome, cropped low QP; SHA-256 of FFmpeg's `yuv4xxp10le`)
 - `testdata/unsupported_*.h264`: one tiny stream per rejected format
 - `testdata/fuzz_regressions/`: crash inputs replayed to check they don't panic
+- `fuzz/`: cargo-fuzz targets (run daily in CI with a cached corpus); `decode_slice_data` and `decode_threaded` damage only the slice NALs of 22 small test streams (`fuzz/common/slice_mutation.rs`) so the macroblock layer is reached behind valid headers
 - Frame threading: every test stream decoded serially and at 1, 2 and 4 threads must match
 - Ignored (slow) tests over the bench corpus: golden digests per SIMD backend, and
   threaded vs serial

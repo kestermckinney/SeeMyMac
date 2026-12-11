@@ -5,7 +5,6 @@
 //! from `decode_slice` enables splitting MB decode logic into methods.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use crate::decoder::Frame;
 
@@ -235,7 +234,7 @@ impl<P: Pixel> SliceContext<'_, P> {
 
     /// Read a CAVLC mb_qp_delta, which spec 7.4.5 limits to
     /// [-(26 + QpBdOffsetY / 2), 25 + QpBdOffsetY / 2] (CABAC's unary code
-    /// is capped instead, see `decode_mb_qp_delta`).
+    /// has FFmpeg's looser bound instead, see `decode_mb_qp_delta`).
     pub(crate) fn read_mb_qp_delta(
         reader: &mut crate::bitstream::BitstreamReader,
     ) -> Result<i32, crate::error::DecodeError> {
@@ -555,19 +554,6 @@ impl<P: Pixel> SliceContext<'_, P> {
         n.is_some_and(|m| {
             self.mb_slice_id[m] == self.this_slice_id && self.is_intra_neighbor_avail(m, sp)
         })
-    }
-
-    /// Build per-MB intra availability array for predict_i4x4_mode.
-    /// When constrained_intra_pred_flag is off or in I-slices, all MBs are available.
-    pub(crate) fn intra_avail_map(&self, sp: &SliceParams) -> Vec<bool> {
-        if !sp.constrained_intra_pred_flag || !(sp.is_p_slice || sp.is_b_slice) {
-            vec![true; self.mb_info.len()]
-        } else {
-            self.mb_info
-                .iter()
-                .map(|info| info.mb_type == MbType::Intra || info.mb_type == MbType::Ipcm)
-                .collect()
-        }
     }
 
     /// Decode a P-slice skip macroblock: median MV prediction, MC, no residual.
@@ -1180,20 +1166,6 @@ impl<P: Pixel> SliceContext<'_, P> {
         (left_cbp, top_cbp, left_cbp_c, top_cbp_c)
     }
 
-    /// Compute intra chroma prediction for both U and V planes.
-    ///
-    /// Gathers neighbor samples (respecting slice boundaries), calls `predict_chroma_8x8`
-    /// for each plane, and returns the two 64-byte prediction buffers.
-    /// Compute I16x16 luma prediction and add residual to the frame.
-    ///
-    /// Gathers neighbor samples (respecting slice boundaries), calls `predict_intra_16x16`,
-    /// adds the 16x16 residual, clamps, and writes to `frame.y`.
-    /// Predict and reconstruct a single I4x4 luma block.
-    ///
-    /// Gathers above/left/above-left neighbor samples (respecting slice boundaries
-    /// and above-right availability per spec 6.4.12), calls `predict_intra_4x4`,
-    /// adds residual, clamps, and writes to `frame.y`.
-    #[allow(clippy::too_many_arguments)]
     /// Predict and reconstruct a single I8x8 luma block (8x8 transform).
     ///
     /// Similar to I4x4 but operates on 8x8 blocks with 16-sample above buffer
@@ -1300,6 +1272,11 @@ impl<P: Pixel> SliceContext<'_, P> {
         );
     }
 
+    /// Predict and reconstruct a single I4x4 luma block.
+    ///
+    /// Gathers above/left/above-left neighbor samples (respecting slice boundaries
+    /// and above-right availability per spec 6.4.12), calls `predict_intra_4x4`,
+    /// adds residual, clamps, and writes to `frame.y`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reconstruct_luma_4x4_block(
         &mut self,

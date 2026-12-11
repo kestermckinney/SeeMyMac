@@ -2,7 +2,7 @@
 //! remote monitor that matches its own display, and one of these covers each other
 //! local display with the remote monitor of the same number. Input goes to the app.
 
-use gpui::{prelude::*, div, img, point, px, rgb, AnyWindowHandle, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ModifiersChangedEvent, ObjectFit, Render, ScrollWheelEvent, Window};
+use gpui::{prelude::*, div, img, point, px, rgb, AnyWindowHandle, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ModifiersChangedEvent, ObjectFit, Render, ScrollEvent, Window};
 
 use crate::{app::App, geometry};
 
@@ -18,7 +18,7 @@ impl SpanScreen {
     pub fn new(app: Entity<App>, main: AnyWindowHandle, monitor: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         // Closing this window ends the connection, which closes the windows on the other
         // monitors too (instead of the app reopening this one).
         let (a, m) = (app.clone(), main);
@@ -53,7 +53,7 @@ impl Render for SpanScreen {
             .overflow_hidden()
             .bg(rgb(0x000000))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
                 let a = Self::area(window);
                 this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, Some(1), Some(true)));
             }))
@@ -81,7 +81,7 @@ impl Render for SpanScreen {
                 let a = Self::area(window);
                 this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, None, None));
             }))
-            .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
                 let (dx, dy) = crate::app::wheel_pixels(ev.delta);
                 let a = Self::area(window);
                 let shift = ev.modifiers.shift;
