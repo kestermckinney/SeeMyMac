@@ -534,6 +534,9 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
 
         // Short reads, so input and clipboard work is never starved by a quiet server.
         framed.get_inner_mut().0.sock.set_read_timeout(Some(POLL))?;
+        for f in sync_locks(&mut stage_, &mut image)? {
+            framed.write_all(&f).context("write to the server")?;
+        }
 
         let mut keys = Keys::default();
         let mut mouse = Mouse::default();
@@ -715,6 +718,9 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
                                 dirty = Some(Rect { l: 0, t: 0, r: w - 1, b: h - 1 });
                                 drop(f);
                                 framed.get_inner_mut().0.sock.set_read_timeout(Some(POLL))?;
+                                for f in sync_locks(&mut stage_, &mut image)? {
+                                    framed.write_all(&f).context("write to the server")?;
+                                }
                                 // A copy made around the resize may have been lost: offer it again.
                                 if clip_state.lock().unwrap().local.is_some() {
                                     let _ = clip_tx.send(ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]));
@@ -869,6 +875,17 @@ fn rdstls_authenticate(s: &mut (impl std::io::Read + Write), p: &ServerRedirecti
         bail!("the server refused the redirected sign-in (RDSTLS result {code:#x})");
     }
     Ok(())
+}
+
+/// Tell the server the lock keys' state, as a client must once the session is active. Without
+/// it Windows keeps whatever the session last had: a Scroll Lock left on (from a PC keyboard, or
+/// the on-screen keyboard) makes Excel scroll the sheet on the arrow keys, and a Mac keyboard has
+/// no key to turn it off. Num Lock is on, as a Mac keypad always types digits; Caps Lock is off,
+/// as typing goes as the characters themselves, already in the case the Mac chose.
+fn sync_locks(stage_: &mut ActiveStage, image: &mut DecodedImage) -> Result<Vec<Vec<u8>>> {
+    let mut frames = Vec::new();
+    send_input(stage_, image, &mut frames, &[ironrdp_input::synchronize_event(false, true, false, false)])?;
+    Ok(frames)
 }
 
 fn send_input(stage_: &mut ActiveStage, image: &mut DecodedImage, frames: &mut Vec<Vec<u8>>, evs: &[FastPathInputEvent]) -> Result<()> {
