@@ -7,6 +7,7 @@ use crate::model::{self, Connection, Proto, Scaling, Store};
 use crate::rdp;
 use crate::rfb::{self, Event, Input};
 use crate::settings::Settings;
+use crate::shortcuts::Action;
 use crate::state::{AppState, Mon, View};
 use crate::vault;
 use gpui::*;
@@ -171,6 +172,7 @@ pub enum Field {
 pub enum SettingsTab {
     General,
     Input,
+    Shortcuts,
     AppleHp,
 }
 
@@ -209,6 +211,10 @@ pub struct App {
     /// Connection whose Delete button was pressed once (a second press confirms).
     pub confirm_delete: Option<String>,
     pub confirm_forget: bool,
+    /// Settings > Shortcuts: the shortcut waiting for its new keys.
+    pub recording: Option<Action>,
+    /// Settings > Shortcuts: why the keys just pressed were not taken.
+    pub shortcut_note: Option<String>,
     /// Id of the open drop-down or toolbar picker, if any.
     pub pick: Option<&'static str>,
     /// Where closing the connection dialog returns to (the manager, if it opened it).
@@ -337,6 +343,8 @@ impl App {
             manage_query: String::new(),
             confirm_delete: None,
             confirm_forget: false,
+            recording: None,
+            shortcut_note: None,
             pick: None,
             dialog_return: View::Idle,
             hp_check: None,
@@ -1045,6 +1053,8 @@ impl App {
     }
 
     pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording = None;
+        self.shortcut_note = None;
         if self.pick.take().is_some() {
             cx.notify();
             return;
@@ -1321,6 +1331,8 @@ impl App {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_tab = SettingsTab::General;
         self.confirm_forget = false;
+        self.recording = None;
+        self.shortcut_note = None;
         self.st.set_view(View::Settings);
         self.field_cursor = None;
         self.field_anchor = None;
@@ -1725,38 +1737,17 @@ impl App {
         let k = &ev.keystroke;
         let m = k.modifiers;
 
-        // Global shortcuts (design §4.1, §6).
-        if m.control && m.alt {
-            let id = self.st.active.clone();
-            match k.key.as_str() {
-                "tab" => self.st.switch_next(),
-                "enter" => self.toggle_full(window, cx),
-                "pageup" => self.set_monitor(&id, Mon::One),
-                "pagedown" => self.set_monitor(&id, Mon::Two),
-                "home" => self.set_monitor(&id, Mon::All),
-                "v" => return self.use_virtual_display(cx),
-                k @ ("left" | "right" | "up" | "down") if self.pan_room() != (0.0, 0.0) => {
-                    // (While spanning, this scrolls the monitor the pointer was last on.)
-                    const STEP: f32 = 120.0;
-                    let (dx, dy) = match k { "left" => (STEP, 0.0), "right" => (-STEP, 0.0), "up" => (0.0, STEP), _ => (0.0, -STEP) };
-                    self.pan_by(dx, dy);
-                }
-                d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" => {
-                    self.st.switch_to_index(d.parse().unwrap_or(0));
-                }
-                _ => return self.forward_key(ev, true),
-            }
-            window.focus(&self.focus);
-            cx.notify();
-            return;
+        if let Some(action) = self.recording {
+            return self.record_shortcut(action, ev, cx);
         }
-        if m.control && !m.alt && !m.shift {
-            match k.key.as_str() {
-                "n" => return self.new_connection_dialog(window, cx),
-                "m" => return self.open_manage(window, cx),
-                "," => return self.open_settings(window, cx),
-                _ => {}
+        // SeeMyMac's own shortcuts (design §4.1, §6), as set in Settings > Shortcuts.
+        if let Some((action, i)) = self.settings.shortcuts.find(k) {
+            if self.run_shortcut(action, i, window, cx) {
+                return;
             }
+        }
+        if m.control && m.alt {
+            return self.forward_key(ev, true);
         }
 
         match self.st.view {
@@ -1775,6 +1766,65 @@ impl App {
             }
             _ => self.handle_overlay_key(ev, window, cx),
         }
+    }
+
+    /// Do what a shortcut is for. False when it does not apply now (scrolling a picture that
+    /// fits), so the keys go to the remote instead.
+    fn run_shortcut(&mut self, action: Action, i: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let id = self.st.active.clone();
+        match action {
+            Action::NewConnection => return { self.new_connection_dialog(window, cx); true },
+            Action::ManageConnections => return { self.open_manage(window, cx); true },
+            Action::Settings => return { self.open_settings(window, cx); true },
+            Action::VirtualDisplay => return { self.use_virtual_display(cx); true },
+            Action::SwitchSession => self.st.switch_next(),
+            Action::GoToSession => self.st.switch_to_index(i + 1),
+            Action::MonitorOne => self.set_monitor(&id, Mon::One),
+            Action::MonitorTwo => self.set_monitor(&id, Mon::Two),
+            Action::BothMonitors => self.set_monitor(&id, Mon::All),
+            Action::FullScreen => self.toggle_full(window, cx),
+            Action::ScrollPicture => {
+                if self.pan_room() == (0.0, 0.0) {
+                    return false;
+                }
+                // Left, right, up, down. (While spanning, this scrolls the monitor the pointer
+                // was last on.)
+                const STEP: f32 = 120.0;
+                let (dx, dy) = [(STEP, 0.0), (-STEP, 0.0), (0.0, STEP), (0.0, -STEP)][i.min(3)];
+                self.pan_by(dx, dy);
+            }
+        }
+        window.focus(&self.focus);
+        cx.notify();
+        true
+    }
+
+    /// Settings > Shortcuts is waiting for keys: take them as `action`'s new shortcut. Esc
+    /// cancels; Backspace or Delete turns the shortcut off.
+    fn record_shortcut(&mut self, action: Action, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let plain = !k.modifiers.modified();
+        match k.key.as_str() {
+            "escape" if plain => self.recording = None,
+            "backspace" | "delete" if plain => {
+                self.settings.shortcuts.set(action, None);
+                self.recording = None;
+                self.save_settings();
+            }
+            _ => match self.settings.shortcuts.record(action, k) {
+                Ok(()) => {
+                    self.recording = None;
+                    self.save_settings();
+                }
+                Err(e) => {
+                    self.shortcut_note = Some(e.message());
+                    cx.notify();
+                    return;
+                }
+            },
+        }
+        self.shortcut_note = None;
+        cx.notify();
     }
 
     pub fn on_key_up(&mut self, ev: &KeyUpEvent, _w: &mut Window, _cx: &mut Context<Self>) {
@@ -1797,8 +1847,15 @@ impl App {
         log::debug!("key down: {} (key_char {}, repeat {})", if k.key.chars().count() == 1 { "character key" } else { k.key.as_str() }, if k.key_char.is_some() { "present" } else { "none" }, ev.is_held);
         if let Some(sym) = sym {
             self.last_input = Some(Instant::now());
-            self.held_keys.insert(k.key.clone(), sym);
             self.send(Input::Key { keysym: sym, down: true });
+            // macOS sends no key-up for a key pressed while Command is held, so release it
+            // now or the remote sees it stuck down (Cmd+C sent to Windows as Ctrl+C, say).
+            // Holding the keys still repeats: each repeat arrives as another key-down.
+            if cfg!(target_os = "macos") && k.modifiers.platform {
+                self.send(Input::Key { keysym: sym, down: false });
+            } else {
+                self.held_keys.insert(k.key.clone(), sym);
+            }
         }
     }
 
@@ -1841,7 +1898,8 @@ impl App {
     }
 
     fn sync_modifiers(&mut self, modifiers: Modifiers) {
-        let (ctrl, cmd) = self.settings.remote_modifiers(modifiers.control, modifiers.platform);
+        let windows = self.active_conn().map_or(false, |c| c.proto == Proto::Rdp);
+        let (ctrl, cmd) = self.settings.remote_modifiers(modifiers.control, modifiers.platform, windows);
         for (id, session) in &mut self.sessions {
             let Some(handle) = session.handle.as_ref().filter(|_| session.status == Status::Connected) else {
                 continue;

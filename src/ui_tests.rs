@@ -932,7 +932,7 @@ fn every_overlay_is_painted_with_a_real_size(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
 
     cx.simulate_keystrokes("ctrl-,");
-    for tab in [crate::app::SettingsTab::General, crate::app::SettingsTab::Input, crate::app::SettingsTab::AppleHp] {
+    for tab in [crate::app::SettingsTab::General, crate::app::SettingsTab::Input, crate::app::SettingsTab::Shortcuts, crate::app::SettingsTab::AppleHp] {
         view.update(cx, |a, _| a.settings_tab = tab);
         assert_on_screen(cx, "settings");
     }
@@ -1432,4 +1432,85 @@ fn local_clipboard_text_is_sent_to_the_session_once(cx: &mut TestAppContext) {
     }
     assert_eq!(texts(&all).len(), 1, "sent once");
     cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
+}
+
+#[gpui::test]
+fn shortcuts_can_be_recorded_turned_off_and_reset(cx: &mut TestAppContext) {
+    use crate::shortcuts::Action;
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(None), None, window, cx));
+    draw(cx);
+    cx.simulate_keystrokes("ctrl-,");
+    view.update(cx, |a, _| a.settings_tab = crate::app::SettingsTab::Shortcuts);
+    draw(cx);
+
+    // A key without Ctrl, Alt or Cmd is refused and recording goes on.
+    view.update(cx, |a, _| a.recording = Some(Action::Settings));
+    cx.simulate_keystrokes("s");
+    assert!(view.read_with(cx, |a, _| a.recording == Some(Action::Settings) && a.shortcut_note.is_some()));
+    // A clash names the shortcut that has the keys.
+    cx.simulate_keystrokes("ctrl-n");
+    assert!(view.read_with(cx, |a, _| a.shortcut_note.as_deref().unwrap_or("").contains("New connection")));
+    cx.simulate_keystrokes("ctrl-shift-s");
+    draw(cx);
+    assert_eq!(view.read_with(cx, |a, _| (a.recording, a.shortcut_note.clone())), (None, None));
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Settings, "recording does not run the shortcut");
+
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("ctrl-,");
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Idle, "the old keys no longer open settings");
+    cx.simulate_keystrokes("ctrl-shift-s");
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Settings, "the new ones do");
+
+    // Backspace while recording turns a shortcut off; Esc cancels without a change.
+    view.update(cx, |a, _| a.recording = Some(Action::ManageConnections));
+    cx.simulate_keystrokes("backspace");
+    view.update(cx, |a, _| a.recording = Some(Action::NewConnection));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Settings, "Esc while recording keeps the panel open");
+    view.read_with(cx, |a, _| {
+        assert_eq!(a.settings.shortcuts.get(Action::ManageConnections), None);
+        assert!(a.settings.shortcuts.is_default(Action::NewConnection));
+    });
+    draw(cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("ctrl-m");
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Idle, "a shortcut that is off does nothing");
+
+    view.update(cx, |a, _| a.settings.shortcuts.reset_all());
+    cx.simulate_keystrokes("ctrl-m");
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Manage);
+}
+
+#[gpui::test]
+fn command_is_ctrl_for_windows_sessions(cx: &mut TestAppContext) {
+    let (port, rx) = fake_mac(32, 18, false);
+    let mut settings = crate::settings::Settings::default();
+    settings.windows_keys = crate::settings::WindowsKeys::CommandIsCtrl;
+    let (view, cx) = cx.add_window_view(|window, cx| App::with_settings(store_with(Some(port)), settings, None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected", |a| a.sessions["c1"].status == Status::Connected);
+    // The fake server speaks RFB; mark the open connection as a Windows PC so the keys are
+    // mapped as they would be for Remote Desktop.
+    view.update(cx, |a, _| {
+        let mut c = a.store.get("c1").unwrap().clone();
+        c.proto = Proto::Rdp;
+        a.store.upsert(c);
+    });
+    cx.simulate_keystrokes("cmd-c");
+    let ctrl_down = [4, 1, 0, 0, 0, 0, 0xff, 0xe3];
+    let c_down = [4, 1, 0, 0, 0, 0, 0, 0x63];
+    let c_up = [4, 0, 0, 0, 0, 0, 0, 0x63];
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut seen = vec![];
+    let done = |seen: &[u8]| {
+        let has = |m: [u8; 8]| seen.windows(8).any(|w| w == m);
+        has(ctrl_down) && has(c_down) && (!cfg!(target_os = "macos") || has(c_up))
+    };
+    while Instant::now() < end && !done(&seen) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            seen = v;
+        }
+    }
+    assert!(done(&seen), "Cmd+C should arrive as Ctrl+C{}: {seen:?}", if cfg!(target_os = "macos") { ", with C released at once" } else { "" });
+    assert!(!seen.windows(8).any(|w| w == [4, 1, 0, 0, 0, 0, 0xff, 0xeb]), "and Command should not arrive as the Windows key");
 }

@@ -3,7 +3,8 @@
 
 use crate::app::{App, Field, SettingsTab, UpdateStatus};
 use crate::model::*;
-use crate::settings::{CommandKey, Settings, RECONNECT_CHOICES};
+use crate::settings::{CommandKey, Settings, WindowsKeys, RECONNECT_CHOICES};
+use crate::shortcuts::Action;
 use crate::view::*;
 use gpui::prelude::*;
 use gpui::*;
@@ -79,7 +80,7 @@ impl App {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(div().px(px(20.0)).pt(px(16.0)).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
                     .child(div().flex().px(px(12.0)).mt(px(8.0)).border_b_1().border_color(rgb(DIVIDER)).children(tabs))
-                    .child(div().px(px(20.0)).py(px(12.0)).w_full().child(body))
+                    .child(div().id("modal-body").px(px(20.0)).py(px(12.0)).w_full().max_h(px((f32::from(self.area.get().size.height) - 170.0).max(240.0))).overflow_y_scroll().child(body))
                     .child(div().flex().items_center().gap(px(8.0)).px(px(20.0)).py(px(14.0)).border_t_1().border_color(rgb(DIVIDER)).child(footer)),
             )
             .into_any_element()
@@ -200,11 +201,13 @@ impl App {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_tab = t;
                     this.field = Field::None;
+                    this.recording = None;
+                    this.shortcut_note = None;
                     cx.notify();
                 }))
                 .child(text)
         };
-        let tabs = div().flex().child(tab("st-general", "General", SettingsTab::General, cx)).child(tab("st-input", "Keyboard", SettingsTab::Input, cx)).child(tab("st-hp", "Apple HP", SettingsTab::AppleHp, cx)).into_any_element();
+        let tabs = div().flex().child(tab("st-general", "General", SettingsTab::General, cx)).child(tab("st-input", "Keyboard", SettingsTab::Input, cx)).child(tab("st-keys", "Shortcuts", SettingsTab::Shortcuts, cx)).child(tab("st-hp", "Apple HP", SettingsTab::AppleHp, cx)).into_any_element();
 
         let body: AnyElement = match self.settings_tab {
             SettingsTab::General => {
@@ -217,7 +220,7 @@ impl App {
                     .child(form_row("Start in", self.settings_cycle("s-start", &StartIn::ALL, st.default_start_in, |p| p.label().to_string(), |s, v| s.default_start_in = v, cx)))
                     .child(form_row("Scaling", self.settings_cycle("s-scale", &Scaling::ALL, st.default_scaling, |p| p.label().to_string(), |s, v| s.default_scaling = v, cx)))
                     .child(self.settings_check("s-virtual", "Use a virtual display for Apple HP", st.default_virtual_display, |s, v| s.default_virtual_display = v, cx))
-                    .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Sessions start on the Mac's own screen. Keep that screen to view existing windows. Use virtual display (Ctrl+Alt+V) switches to a separate display, which may start with an empty desktop."))
+                    .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(format!("Sessions start on the Mac's own screen. Keep that screen to view existing windows. Use virtual display{} switches to a separate display, which may start with an empty desktop.", Some(st.shortcuts.label(Action::VirtualDisplay)).filter(|l| !l.is_empty()).map(|l| format!(" ({l})")).unwrap_or_default())))
                     .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Files"))
                     .child(form_row("Save files from the Mac in", self.text_field("s-download", Field::Download, &st.download_dir, "~/Downloads", false, cx).into_any_element()))
                     .when(cfg!(target_os = "macos"), |d| {
@@ -248,36 +251,30 @@ impl App {
                     .child(div().pt(px(6.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(format!("Connections are stored in {data_path}. Passwords are kept in the system keyring, never in that file.")))
                     .into_any_element()
             }
-            SettingsTab::Input => div()
-                .flex()
-                .flex_col()
-                .child(form_row("Mac Command key", self.settings_cycle("s-cmd", &CommandKey::ALL, st.command_key, |c| c.label().to_string(), |s, v| s.command_key = v, cx)))
-                .child(form_row(
-                    "System shortcuts",
-                    self.settings_cycle("s-syskeys", &[true, false], st.capture_system_keys, |on| if on { "Send to the Mac (Super, Super+Space, Alt+Tab…)".into() } else { "Keep for this PC".into() }, |s, v| s.capture_system_keys = v, cx),
-                ))
-                .child(form_row(
-                    "Zoomed in",
-                    self.settings_cycle("s-edge", &[true, false], st.edge_scroll, |on| if on { "Scroll when the pointer touches a window edge".into() } else { "Scroll with the wheel or Ctrl+Alt+arrows only".into() }, |s, v| s.edge_scroll = v, cx),
-                ))
-                .child(div().pb(px(6.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("GNOME asks once whether to allow this. Super+Escape gives the shortcuts back to this PC until you click the session again."))
-                .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Keyboard shortcuts"))
-                .children(
-                    [
-                        ("Ctrl+Alt+Tab", "Switch session"),
-                        ("Ctrl+Alt+1 … 9", "Go to session"),
-                        ("Ctrl+Alt+PgUp / PgDn / Home", "Monitor 1 / 2 / Both"),
-                        ("Ctrl+Alt+Enter", "Full screen"),
-                        ("Ctrl+Alt+Arrows", "Scroll a zoomed-in picture"),
-                        ("Ctrl+Alt+V", "Apple HP: use the virtual display"),
-                        ("Ctrl+N", "New connection"),
-                        ("Ctrl+M", "Manage all connections"),
-                        ("Ctrl+,", "Settings"),
-                        ("Esc", "Close a panel"),
-                    ]
-                    .map(|(k, v)| div().flex().h(px(24.0)).child(div().w(px(230.0)).text_color(rgb(MUTED)).child(k)).child(div().child(v))),
-                )
-                .into_any_element(),
+            SettingsTab::Input => {
+                let scroll_keys = st.shortcuts.label(Action::ScrollPicture);
+                let scroll_off = if scroll_keys.is_empty() { "Scroll with the wheel only".to_string() } else { format!("Scroll with the wheel or {scroll_keys} only") };
+                let (local_cmd, local_ctrl) = if cfg!(target_os = "macos") { ("Command", "Control") } else { ("the Windows key", "Ctrl") };
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(form_row("Mac and VNC sessions", self.settings_cycle("s-cmd", &CommandKey::ALL, st.command_key, |c| c.label().to_string(), |s, v| s.command_key = v, cx)))
+                    .child(form_row("Windows sessions (RDP)", self.settings_cycle("s-winkeys", &WindowsKeys::ALL, st.windows_keys, |c| c.label().to_string(), |s, v| s.windows_keys = v, cx)))
+                    .child(div().pl(px(202.0)).pb(px(6.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(format!(
+                        "A Mac's shortcuts use Command where Windows uses Ctrl. With Command is Ctrl, {local_cmd}+C, +V, +X, +Z, +A and the rest copy, paste and undo on Windows as they do here, and {local_ctrl} is sent as the Windows key."
+                    )))
+                    .child(form_row(
+                        "System shortcuts",
+                        self.settings_cycle("s-syskeys", &[true, false], st.capture_system_keys, |on| if on { "Send to the Mac (Super, Super+Space, Alt+Tab…)".into() } else { "Keep for this PC".into() }, |s, v| s.capture_system_keys = v, cx),
+                    ))
+                    .child(form_row(
+                        "Zoomed in",
+                        self.settings_cycle("s-edge", &[true, false], st.edge_scroll, move |on| if on { "Scroll when the pointer touches a window edge".into() } else { scroll_off.clone() }, |s, v| s.edge_scroll = v, cx),
+                    ))
+                    .child(div().pb(px(6.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("GNOME asks once whether to allow this. Super+Escape gives the shortcuts back to this PC until you click the session again."))
+                    .into_any_element()
+            }
+            SettingsTab::Shortcuts => self.shortcuts_tab(cx),
             SettingsTab::AppleHp => div()
                 .w_full()
                 .flex()
@@ -304,6 +301,91 @@ impl App {
             .child(primary_btn("settings-close", "Done").on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
             .into_any_element();
         self.modal("settings-scrim", "settings", 640.0, "Settings", Some(tabs), div().w_full().min_h(px(400.0)).child(body).into_any_element(), footer, cx)
+    }
+
+    /// Settings > Shortcuts: each of SeeMyMac's own shortcuts, with a button that records new
+    /// keys for it.
+    fn shortcuts_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let keys = &self.settings.shortcuts;
+        let mut list = div().flex().flex_col();
+        for action in Action::ALL {
+            let recording = self.recording == Some(action);
+            let label = keys.label(action);
+            let shown = if recording { "Press the new keys…".to_string() } else if label.is_empty() { "Off".to_string() } else { label };
+            let id = format!("sc-{action:?}");
+            let button = div()
+                .id(SharedString::from(id.clone()))
+                .w(px(200.0))
+                .h(px(28.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .flex_none()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .text_size(px(13.0))
+                .border_1()
+                .border_color(rgb(if recording { ACCENT } else { BORDER }))
+                .text_color(rgb(if recording { ACCENT } else { TEXT }))
+                .hover(|s| s.bg(rgb(SELECTED)))
+                .child(shown)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.recording = if this.recording == Some(action) { None } else { Some(action) };
+                    this.shortcut_note = None;
+                    this.field = Field::None;
+                    window.focus(&this.focus);
+                    cx.notify();
+                }));
+            let reset = (!keys.is_default(action)).then(|| {
+                small_btn(SharedString::from(format!("{id}-reset")), "Reset", MUTED).on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings.shortcuts.reset(action);
+                    this.recording = None;
+                    this.shortcut_note = None;
+                    this.save_settings();
+                    cx.notify();
+                }))
+            });
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .h(px(34.0))
+                    .child(div().w(px(230.0)).flex_none().child(label_text(action.label())))
+                    .child(button)
+                    .children(reset),
+            );
+        }
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .h(px(34.0))
+                .child(div().w(px(230.0)).flex_none().child(label_text("Close a panel")))
+                .child(div().px(px(11.0)).text_color(rgb(MUTED)).child("Esc")),
+        );
+        let hint = match (&self.shortcut_note, self.recording) {
+            (Some(note), _) => div().text_color(rgb(DANGER)).child(note.clone()),
+            (None, Some(a)) if a.group().is_some() => div().text_color(rgb(MUTED)).child("Hold the modifiers you want and press one of the keys, such as Ctrl+Alt+1. Esc cancels; Backspace turns the shortcut off."),
+            (None, Some(_)) => div().text_color(rgb(MUTED)).child("Press the keys, with Ctrl, Alt or Cmd. Esc cancels; Backspace turns the shortcut off."),
+            (None, None) => div().text_color(rgb(MUTED)).child("Click a shortcut to change it. A shortcut's keys are kept by SeeMyMac; every other key goes to the remote."),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(list)
+            .child(div().pt(px(8.0)).min_h(px(40.0)).text_size(px(12.0)).child(hint))
+            .when(!keys.all_default(), |d| {
+                d.child(div().flex().pt(px(4.0)).child(small_btn("sc-reset-all", "Restore all defaults", TEXT).on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.shortcuts.reset_all();
+                    this.recording = None;
+                    this.shortcut_note = None;
+                    this.save_settings();
+                    cx.notify();
+                }))))
+            })
+            .into_any_element()
     }
 
     // ----- about ----------------------------------------------------------------

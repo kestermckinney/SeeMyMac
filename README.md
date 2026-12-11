@@ -101,7 +101,9 @@ Connections set to **RDP** use a native client built on the [IronRDP](https://gi
 crates (`src/rdp.rs`; pure Rust, no FreeRDP). It connects with TLS and NLA (a user name and password),
 and supports:
 
-- the desktop picture (IronRDP's bitmap codecs), keyboard and mouse including the wheel;
+- the desktop picture (IronRDP's bitmap codecs), keyboard and mouse including the wheel. On a Mac,
+  Command is sent as Ctrl, so Cmd+C, Cmd+V and the rest copy and paste on Windows as they do on the
+  Mac, and Control is sent as the Windows key (Settings → Keyboard → Windows sessions);
 - clipboard text in both directions, and files: drop files or folders onto the window to copy them to
   the server, and files copied on the server are saved to the download folder;
 - audio playback (PCM, through the same PulseAudio/PipeWire or WASAPI output as Apple HP);
@@ -212,9 +214,14 @@ is unavailable or disconnects, the screen-sharing session continues silently.
 
 Keyboard: on Wayland (GNOME, KDE and others) SeeMyMac asks the desktop to pass
 its own shortcuts, such as Super, Super+Space and Alt+Tab, to the Mac while a
-connected session has focus (Settings → Input → System shortcuts). GNOME asks once
+connected session has focus (Settings → Keyboard → System shortcuts). GNOME asks once
 whether to allow it; Super+Escape gives the shortcuts back to this PC, and clicking
 the session sends them to the Mac again. X11 sessions keep the desktop's shortcuts.
+
+SeeMyMac's own shortcuts (Ctrl+Alt+Tab to switch sessions, Ctrl+Alt+Enter for full
+screen, Ctrl+N for a new connection and the rest) can be changed in Settings →
+Shortcuts: click one and press the new keys, or press Backspace to turn it off so its
+keys go to the remote. Every other keystroke goes to the remote.
 
 Clipboard: text copied on either side is pasted on the other, over HP and plain
 VNC, while the connection's **Local resources → Clipboard** option is on. Macs

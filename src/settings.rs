@@ -3,6 +3,7 @@
 //! dialog styling and exposes only options that have an effect.
 
 use crate::model::{Connection, Proto, Scaling, StartIn};
+use crate::shortcuts::Shortcuts;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -18,10 +19,39 @@ pub enum CommandKey {
 impl CommandKey {
     pub const ALL: [CommandKey; 2] = [Self::SuperIsCommand, Self::CtrlIsCommand];
     pub fn label(self) -> &'static str {
-        match self {
-            Self::SuperIsCommand => "Windows/Super key is Command",
-            Self::CtrlIsCommand => "Ctrl is Command (swap Ctrl and Super)",
+        match (self, cfg!(target_os = "macos")) {
+            (Self::SuperIsCommand, true) => "Keys as pressed",
+            (Self::CtrlIsCommand, true) => "Swap Control and Command",
+            (Self::SuperIsCommand, false) => "Windows/Super key is Command",
+            (Self::CtrlIsCommand, false) => "Ctrl is Command (swap Ctrl and Super)",
         }
+    }
+}
+
+/// Which local key is sent to a Windows PC (Remote Desktop sessions) as its Ctrl key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowsKeys {
+    /// Ctrl is Ctrl, and Command (Mac) or the Windows key is the Windows key.
+    AsPressed,
+    /// Command (Mac) or the Windows key is Ctrl, so Cmd+C / Cmd+V copy and paste as on a
+    /// Mac; Ctrl becomes the Windows key.
+    CommandIsCtrl,
+}
+
+impl WindowsKeys {
+    pub const ALL: [WindowsKeys; 2] = [Self::CommandIsCtrl, Self::AsPressed];
+    pub fn label(self) -> &'static str {
+        match (self, cfg!(target_os = "macos")) {
+            (Self::CommandIsCtrl, true) => "Command is Ctrl (Cmd+C, Cmd+V… as on a Mac)",
+            (Self::AsPressed, true) => "Keys as pressed (Command is the Windows key)",
+            (Self::CommandIsCtrl, false) => "Swap Ctrl and the Windows key",
+            (Self::AsPressed, false) => "Keys as pressed",
+        }
+    }
+
+    /// On a Mac, Command does what Ctrl does on Windows; elsewhere the keys already agree.
+    pub fn default_here() -> Self {
+        if cfg!(target_os = "macos") { Self::CommandIsCtrl } else { Self::AsPressed }
     }
 }
 
@@ -35,6 +65,10 @@ pub struct Settings {
     /// Automatic reconnect attempts after a dropped session (when the connection allows it).
     pub max_reconnects: u32,
     pub command_key: CommandKey,
+    /// The same for Windows PCs (Remote Desktop sessions).
+    pub windows_keys: WindowsKeys,
+    /// SeeMyMac's own shortcuts, where the user changed them.
+    pub shortcuts: Shortcuts,
     /// Ask the desktop to pass its own shortcuts (Super, Super+Space, Alt+Tab…) to the Mac.
     pub capture_system_keys: bool,
     /// While zoomed in, pushing the pointer against a window edge scrolls the picture that way.
@@ -62,6 +96,8 @@ impl Default for Settings {
             default_virtual_display: true,
             max_reconnects: 5,
             command_key: CommandKey::SuperIsCommand,
+            windows_keys: WindowsKeys::default_here(),
+            shortcuts: Shortcuts::default(),
             capture_system_keys: true,
             edge_scroll: true,
             check_updates: true,
@@ -130,12 +166,11 @@ impl Settings {
         self.show_toolbar || !cfg!(target_os = "macos")
     }
 
-    /// Which modifier keys to send to the Mac, given the local state: (Control, Command).
-    pub fn remote_modifiers(&self, local_ctrl: bool, local_super: bool) -> (bool, bool) {
-        match self.command_key {
-            CommandKey::SuperIsCommand => (local_ctrl, local_super),
-            CommandKey::CtrlIsCommand => (local_super, local_ctrl),
-        }
+    /// Which modifier keys to send to the remote, given the local state: (Control, and
+    /// Command on a Mac or the Windows key on a PC). `windows` is a Remote Desktop session.
+    pub fn remote_modifiers(&self, local_ctrl: bool, local_super: bool, windows: bool) -> (bool, bool) {
+        let swap = if windows { self.windows_keys == WindowsKeys::CommandIsCtrl } else { self.command_key == CommandKey::CtrlIsCommand };
+        if swap { (local_super, local_ctrl) } else { (local_ctrl, local_super) }
     }
 }
 
@@ -199,11 +234,22 @@ mod tests {
 
     #[test]
     fn command_key_mapping_swaps_ctrl_and_super() {
-        let normal = Settings::default();
-        assert_eq!(normal.remote_modifiers(true, false), (true, false));
-        assert_eq!(normal.remote_modifiers(false, true), (false, true));
-        let swap = Settings { command_key: CommandKey::CtrlIsCommand, ..Settings::default() };
-        assert_eq!(swap.remote_modifiers(true, false), (false, true), "local Ctrl becomes Command");
-        assert_eq!(swap.remote_modifiers(false, true), (true, false), "local Super becomes Ctrl");
+        let normal = Settings { windows_keys: WindowsKeys::AsPressed, ..Settings::default() };
+        assert_eq!(normal.remote_modifiers(true, false, false), (true, false));
+        assert_eq!(normal.remote_modifiers(false, true, false), (false, true));
+        assert_eq!(normal.remote_modifiers(false, true, true), (false, true));
+        let swap = Settings { command_key: CommandKey::CtrlIsCommand, ..normal.clone() };
+        assert_eq!(swap.remote_modifiers(true, false, false), (false, true), "local Ctrl becomes Command");
+        assert_eq!(swap.remote_modifiers(false, true, false), (true, false), "local Super becomes Ctrl");
+        assert_eq!(swap.remote_modifiers(true, false, true), (true, false), "Windows sessions have their own setting");
+    }
+
+    #[test]
+    fn command_is_ctrl_for_windows_sessions() {
+        let s = Settings { windows_keys: WindowsKeys::CommandIsCtrl, ..Settings::default() };
+        assert_eq!(s.remote_modifiers(false, true, true), (true, false), "Cmd+C is Ctrl+C on Windows");
+        assert_eq!(s.remote_modifiers(true, false, true), (false, true), "Ctrl is the Windows key");
+        assert_eq!(s.remote_modifiers(false, true, false), (false, true), "Mac sessions keep Command");
+        assert_eq!(Settings::default().windows_keys == WindowsKeys::CommandIsCtrl, cfg!(target_os = "macos"));
     }
 }

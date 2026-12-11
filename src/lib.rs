@@ -15,6 +15,7 @@ pub mod rdp_rail;
 pub mod rdp_scard;
 pub mod rfb;
 pub mod settings;
+pub mod shortcuts;
 pub mod span;
 pub mod update;
 pub mod state;

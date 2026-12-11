@@ -3,6 +3,7 @@
 use crate::app::{App, DialogTab, Field, Status, KEY_COMBOS};
 use crate::geometry;
 use crate::model::*;
+use crate::shortcuts::Action;
 use crate::state::{Mon, View};
 use gpui::prelude::*;
 use gpui::*;
@@ -815,7 +816,7 @@ impl App {
                         .child(dot(status_color(&s.status)))
                         .child(div().flex_1().truncate().child(c.display_name().to_string()))
                         .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(s.status.label()))
-                        .when(i < 9, |d| d.child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(format!("Ctrl+Alt+{}", i + 1)))),
+                        .when(i < 9, |d| d.child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(self.settings.shortcuts.label_with(Action::GoToSession, &(i + 1).to_string())))),
                 );
             }
         }
@@ -856,7 +857,7 @@ impl App {
             list = list.child(div().px(px(14.0)).py(px(12.0)).text_color(rgb(MUTED)).child(if q.trim().is_empty() { "No saved connections yet.".to_string() } else { format!("No match. Press Enter to connect to “{}”.", q.trim()) }));
         }
 
-        let action = |id: &'static str, text: &'static str, hint: &'static str| {
+        let action = |id: &'static str, text: &'static str, hint: SharedString| {
             row_base(ElementId::from(id)).child(svg().path(match id { "act-new" => "ui/new.svg", "act-manage" => "ui/connections.svg", "act-getfile" => "ui/download.svg", _ => "ui/settings.svg" }).size(px(18.0)).text_color(rgb(TEXT))).child(div().flex_1().child(text)).child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(hint))
         };
 
@@ -879,11 +880,11 @@ impl App {
             .child(div().p(px(10.0)).child(self.text_field("quick", Field::Quick, &self.quick, "Quick connect: search or enter a host name", false, cx)))
             .child(div().id("menu-list").flex_1().min_h_0().overflow_y_scroll().child(list))
             .child(div().h(px(1.0)).bg(rgb(DIVIDER)).mt(px(6.0)))
-            .child(action("act-new", "New connection…", "Ctrl+N").on_click(cx.listener(|this, _, window, cx| this.new_connection_dialog(window, cx))))
-            .child(action("act-manage", "Manage all connections…", "Ctrl+M").on_click(cx.listener(|this, _, window, cx| this.open_manage(window, cx))))
-            .child(action("act-getfile", "Get file from Mac…", "").on_click(cx.listener(|this, _, window, cx| this.open_get_file(window, cx))))
-            .child(action("act-settings", "Settings", "Ctrl+,").on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))))
-            .child(action("act-about", "About...", "").on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx))))
+            .child(action("act-new", "New connection…", self.settings.shortcuts.label(Action::NewConnection).into()).on_click(cx.listener(|this, _, window, cx| this.new_connection_dialog(window, cx))))
+            .child(action("act-manage", "Manage all connections…", self.settings.shortcuts.label(Action::ManageConnections).into()).on_click(cx.listener(|this, _, window, cx| this.open_manage(window, cx))))
+            .child(action("act-getfile", "Get file from Mac…", "".into()).on_click(cx.listener(|this, _, window, cx| this.open_get_file(window, cx))))
+            .child(action("act-settings", "Settings", self.settings.shortcuts.label(Action::Settings).into()).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))))
+            .child(action("act-about", "About...", "".into()).on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx))))
             .child(div().h(px(1.0)).bg(rgb(DIVIDER)))
             .child(row_base(ElementId::from("act-exit"))
                 .debug_selector(|| "act-exit".into())
@@ -926,7 +927,7 @@ impl App {
                             .gap(px(8.0))
                             .child(dot(status_color(&s.status)))
                             .child(div().flex_1().truncate().child(c.display_name().to_string()))
-                            .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(if i < 9 { format!("Ctrl+Alt+{}", i + 1) } else { String::new() })),
+                            .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(if i < 9 { self.settings.shortcuts.label_with(Action::GoToSession, &(i + 1).to_string()) } else { String::new() })),
                     ),
             );
         }
