@@ -51,12 +51,12 @@ fi
 
 # ── Source pins ──────────────────────────────────────────────────────────────
 # SMM_REF  Which SeeMyMac source build/install/repo compile:
-#            latest  (default) the newest v* tag on GitHub
-#            pinned  the `commit:` value committed in the manifest, untouched
+#            pinned  (default) the commit paired with generated-sources.json
+#            latest  the newest v* tag on GitHub
 #            <tag|branch|sha>  that ref, e.g. v0.1.0, main, or a full commit SHA
 #          The resolved pin goes into a generated copy of the manifest; the
 #          committed manifest is never edited.
-SMM_REF="${SMM_REF:-latest}"
+SMM_REF="${SMM_REF:-pinned}"
 SMM_GIT_URL="https://github.com/kestermckinney/SeeMyMac.git"
 # SMM_SOURCE_URL  Clone the app source from here instead of GitHub (for example
 #                 a local checkout, so unpushed commits can be built).
@@ -118,11 +118,11 @@ usage() {
     echo "Usage: $0 [setup|sources|build|lint|run|install|repo|bundle|clean]"
     echo ""
     echo "  NOTE: build/install/repo clone SeeMyMac from GitHub. By default they"
-    echo "        build the newest v* tag. Override with SMM_REF=<tag|branch|sha>,"
-    echo "        or SMM_REF=pinned to use the manifest's committed 'commit:'."
+    echo "        use the manifest pin. Override with SMM_REF=latest or SMM_REF=<tag|branch|sha>."
+    echo "        The selected ref must match the Cargo.lock used to generate the sources."
     echo "        Push before building."
     echo ""
-    echo "  setup      Install flatpak-builder, runtime/SDK, Rust extension, and lint tooling"
+    echo "  setup      Install flatpak-builder, runtime/SDK and lint tooling"
     echo "  sources    Regenerate generated-sources.json from ../../Cargo.lock"
     echo "  build      Build the Flatpak (runs setup check first)"
     echo "  lint       Run Flathub-style validation (manifest, metainfo, desktop)"
@@ -147,8 +147,8 @@ cmd_setup() {
     echo "==> Ensuring Flathub remote exists..."
     flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
-    echo "==> Installing runtime, SDK and Rust extension ${RUNTIME_VERSION}..."
-    flatpak install -y --noninteractive flathub org.freedesktop.Platform//${RUNTIME_VERSION} org.freedesktop.Sdk//${RUNTIME_VERSION} org.freedesktop.Sdk.Extension.rust-stable//${RUNTIME_VERSION} || true
+    echo "==> Installing runtime and SDK ${RUNTIME_VERSION}..."
+    flatpak install -y --noninteractive flathub org.freedesktop.Platform//${RUNTIME_VERSION} org.freedesktop.Sdk//${RUNTIME_VERSION} || true
 
     echo "==> Installing Flathub lint tooling (${LINTER_APP} + appstream + desktop-file-utils)..."
     flatpak install -y --noninteractive flathub "$LINTER_APP" || true

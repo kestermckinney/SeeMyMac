@@ -22,8 +22,6 @@ env:
 jobs:
   flatpak:
     name: Flatpak (Linux)
-    # The Flatpak build needs a v* tag (build-flatpak-release.sh checks it), so it skips manual runs.
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     # flatpak-builder needs bubblewrap and FUSE-free sandboxing from a privileged container.
     container:
@@ -41,6 +39,7 @@ jobs:
           fetch-depth: 0
 
       - name: Write the Flatpak signing key
+        if: github.ref_type == 'tag'
         env:
           KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
         run: |
@@ -48,7 +47,7 @@ jobs:
           printf '%s\n' "$KEY" > "$RUNNER_TEMP/flatpak-signing-key.asc"
           echo "FLATPAK_GPG_PRIVATE_KEY=$RUNNER_TEMP/flatpak-signing-key.asc" >> "$GITHUB_ENV"
 
-      - name: Build, sign and bundle
+      - name: Build and bundle
         run: bash packaging/ci/build-flatpak-release.sh
 
       - name: Stage the Flatpak files
@@ -65,6 +64,7 @@ jobs:
       # The signed OSTree repository, with the .flatpakrepo users add and its icon. The pages
       # job publishes it at https://kestermckinney.github.io/SeeMyMac/flatpak/.
       - name: Stage the Flatpak repository
+        if: github.ref_type == 'tag'
         run: |
           mkdir -p dist/flatpak-repo
           cp -r packaging/linux/flatpak-repo/. dist/flatpak-repo/
@@ -73,6 +73,7 @@ jobs:
           cp assets/icons/seemac.png dist/flatpak-repo/icon.png
 
       - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
         with:
           name: flatpak-repo
           path: dist/flatpak-repo/

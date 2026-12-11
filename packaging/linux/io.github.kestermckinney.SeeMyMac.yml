@@ -2,12 +2,10 @@ app-id: io.github.kestermckinney.SeeMyMac
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
-sdk-extensions:
-  - org.freedesktop.Sdk.Extension.rust-stable
 command: see_my_mac
 
 build-options:
-  append-path: /usr/lib/sdk/rust-stable/bin
+  prepend-path: /run/build/see-my-mac/rust-toolchain/bin
   env:
     CARGO_HOME: /run/build/see-my-mac/cargo
 
@@ -33,8 +31,12 @@ modules:
   - name: see-my-mac
     buildsystem: simple
     build-commands:
-      - cargo --offline fetch --manifest-path Cargo.toml --verbose
-      - cargo --offline build --release --verbose --bin see_my_mac
+      - |
+        for component in rustc rust-std cargo; do
+          bash "rust-dist/$component/install.sh" --prefix="$PWD/rust-toolchain" --disable-ldconfig || exit 1
+        done
+      - rustc --version
+      - cargo --offline build --locked --release --verbose --bin see_my_mac
       - install -Dm755 target/release/see_my_mac /app/bin/see_my_mac
       - install -Dm644 packaging/linux/io.github.kestermckinney.SeeMyMac.desktop /app/share/applications/io.github.kestermckinney.SeeMyMac.desktop
       - install -Dm644 packaging/linux/io.github.kestermckinney.SeeMyMac.metainfo.xml /app/share/metainfo/io.github.kestermckinney.SeeMyMac.metainfo.xml
@@ -43,10 +45,11 @@ modules:
     sources:
       # Pinned git source (immutable and fetched from the public remote).
       # build-flatpak.sh overwrites `commit:` with the resolved ref's SHA (see
-      # SMM_REF there). The value here is only used with SMM_REF=pinned or when
-      # building this file directly.
+      # SMM_REF there) when another ref is requested. Keep this pin paired with
+      # generated-sources.json.
       - type: git
         url: https://github.com/kestermckinney/SeeMyMac.git
-        commit: e50c45cce5c345c56493a13624d8d1bcaa98e38e
+        commit: 3ce37b488cb7e48109a2c9f13a5c7afe025984a6
+      - rust-sources.yml
       # Cargo crates (generated from Cargo.lock; refresh with `build-flatpak.sh sources`).
       - generated-sources.json

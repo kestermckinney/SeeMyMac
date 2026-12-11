@@ -1,0 +1,29 @@
+name: Linux tests
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libfontconfig1-dev libfreetype-dev libssl-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev nasm pkg-config
+      - name: Install Rust
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Run Linux tests
+        run: cargo +1.100.0 test --locked

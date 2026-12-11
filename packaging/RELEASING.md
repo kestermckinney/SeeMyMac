@@ -30,8 +30,8 @@ The updater reads the latest published release from
 pre-releases are never offered. It installs the `setup.exe` on Windows and the macOS
 `.zip` on macOS, so keep those file names. On Linux it only links to the release page.
 
-A manual run (**Actions → Release installers → Run workflow**) builds the Windows and macOS
-installers as workflow artifacts without creating a release. The Flatpak job only runs for tags.
+A manual branch run (**Actions → Release installers → Run workflow**) uploads the Windows and macOS
+installers and an unsigned Flatpak as workflow artifacts. Tag runs sign the Flatpak and publish the release.
 
 ## Cutting a release
 
@@ -95,13 +95,15 @@ uses an App Store Connect API key instead. Leave out `--all` for a quick unsigne
 ### Linux
 
 The app is Rust, so the Flatpak builds offline from `generated-sources.json` (every crate
-in `Cargo.lock`, with checksums) using the `org.freedesktop.Sdk.Extension.rust-stable`
-extension on the freedesktop 25.08 runtime. The release job regenerates that file; after
-changing dependencies locally, run `packaging/linux/build-flatpak.sh sources` and commit it.
+in `Cargo.lock`, with checksums) using the Rust 1.100.0 components pinned in
+`packaging/linux/rust-sources.yml` and the Freedesktop 25.08 runtime. After changing dependencies, run
+`packaging/linux/build-flatpak.sh sources` and commit the generated file. Keep the manifest pin
+paired with that lockfile. GitHub Actions builds the exact workflow commit and regenerates
+the crate sources from its lockfile.
 
 ```bash
-packaging/linux/build-flatpak.sh setup      # runtime, SDK, rust extension, lint tools (once)
-packaging/linux/build-flatpak.sh install    # builds the newest v* tag from GitHub; SMM_REF=main for the branch tip
+packaging/linux/build-flatpak.sh setup      # runtime, SDK, lint tools (once)
+packaging/linux/build-flatpak.sh install    # builds the commit pinned in the manifest
 flatpak run io.github.kestermckinney.SeeMyMac
 ```
 

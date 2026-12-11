@@ -256,6 +256,8 @@ fn updates_are_checked_periodically_without_interrupting_a_session(cx: &mut Test
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn linux_update_notice_opens_the_github_project(cx: &mut TestAppContext) {
+    // The update check wakes the UI from a background thread.
+    cx.executor().allow_parking();
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(None), None, window, cx));
     view.update(cx, |app, cx| {
         app.update_checker = || crate::update::CheckResult::GitHubNotice("9.9.9".into());
