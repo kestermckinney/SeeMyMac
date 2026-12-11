@@ -1,6 +1,6 @@
 [package]
 name = "see_my_mac"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 # gpui 0.3 needs Rust 1.100 or newer; older toolchains stop here with a clear message.
 rust-version = "1.100"
