@@ -1424,10 +1424,13 @@ impl Render for App {
             }))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer(ev.position, Some(2), Some(true))))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, _| this.pointer(ev.position, Some(4), Some(true))))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, _| this.pointer(ev.position, Some(1), Some(false))))
-            .on_mouse_up(MouseButton::Middle, cx.listener(|this, ev: &MouseUpEvent, _, _| this.pointer(ev.position, Some(2), Some(false))))
-            .on_mouse_up(MouseButton::Right, cx.listener(|this, ev: &MouseUpEvent, _, _| this.pointer(ev.position, Some(4), Some(false))))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.pointer(ev.position, None, None)))
+            // Moves with a button held, and releases, go through `held_mouse`, which hears them
+            // even when the pointer has left this window.
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
+                if this.buttons == 0 {
+                    this.pointer(ev.position, None, None);
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths.paths().to_vec(), cx)))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let (dx, dy) = crate::app::wheel_pixels(ev.delta);
@@ -1436,6 +1439,7 @@ impl Render for App {
                 }
             }))
             .child(content)
+            .child(crate::app::held_mouse(cx.entity().downgrade(), |this, _, pos, b, d| this.held_pointer(pos, b, d)))
             .when(!self.st.pinned && bar, |d| d.child(self.pull_tab(cx)))
             .when(!self.st.pinned && bar && self.pull_drag.is_some(), |d| d.child(self.pull_drag_overlay(cx)))
             .when_some(self.active_session().and_then(|s| s.file_note.as_ref()), |d, n| d.child(Self::file_note(n, cx)))

@@ -2,7 +2,7 @@
 //! remote monitor that matches its own display, and one of these covers each other
 //! local display with the remote monitor of the same number. Input goes to the app.
 
-use gpui::{prelude::*, div, img, point, px, rgb, AnyWindowHandle, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ModifiersChangedEvent, ObjectFit, Render, ScrollEvent, Window};
+use gpui::{prelude::*, div, img, point, px, rgb, AnyWindowHandle, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ModifiersChangedEvent, ObjectFit, Render, ScrollEvent, Window};
 
 use crate::{app::App, geometry};
 
@@ -65,21 +65,15 @@ impl Render for SpanScreen {
                 let a = Self::area(window);
                 this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, Some(4), Some(true)));
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
-                let a = Self::area(window);
-                this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, Some(1), Some(false)));
-            }))
-            .on_mouse_up(MouseButton::Middle, cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
-                let a = Self::area(window);
-                this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, Some(2), Some(false)));
-            }))
-            .on_mouse_up(MouseButton::Right, cx.listener(move |this, ev: &MouseUpEvent, window, cx| {
-                let a = Self::area(window);
-                this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, Some(4), Some(false)));
-            }))
+            // Moves with a button held, and releases, go through `held_mouse`, which hears them
+            // even when the pointer has left this window.
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, window, cx| {
                 let a = Self::area(window);
-                this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, None, None));
+                this.app.update(cx, |app, _| {
+                    if app.buttons == 0 {
+                        app.pointer_at(Some(m), a, ev.position, None, None);
+                    }
+                });
             }))
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
                 let (dx, dy) = crate::app::wheel_pixels(ev.delta);
@@ -108,5 +102,6 @@ impl Render for SpanScreen {
             }))
             .children(picture)
             .children(bars)
+            .child(crate::app::held_mouse(self.app.downgrade(), move |app, window, pos, b, d| app.held_pointer_at(Some(m), Self::area(window), pos, b, d)))
     }
 }

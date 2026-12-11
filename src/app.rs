@@ -1996,6 +1996,47 @@ impl App {
         self.pointer_at(mon, area, pos, buttons, down);
     }
 
+    /// A move or release while a mouse button is held, from the main window. See `held_pointer_at`.
+    pub fn held_pointer(&mut self, pos: Point<Pixels>, buttons: Option<u8>, down: Option<bool>) {
+        let mon = self.span.then_some(self.span_main);
+        let area = self.area.get();
+        self.held_pointer_at(mon, area, pos, buttons, down);
+    }
+
+    /// A move or release while a mouse button is held, from the window showing monitor `mon`.
+    /// The OS keeps sending these to the window the press started in, even once the pointer is
+    /// outside it, over another monitor's window, so when spanning they go to the remote monitor
+    /// on the local display under the pointer. A release always lets go of the button here, even
+    /// when it cannot be forwarded, so a lost release never leaves it held.
+    pub fn held_pointer_at(&mut self, mon: Option<usize>, area: Bounds<Pixels>, pos: Point<Pixels>, buttons: Option<u8>, down: Option<bool>) {
+        let (mon, area, pos) = self.span_target(mon, area, pos);
+        self.pointer_at(mon, area, pos, buttons, down);
+        if let (Some(mask), Some(false)) = (buttons, down) {
+            self.buttons &= !mask;
+        }
+    }
+
+    /// When spanning, the monitor, its window's remote area and the position in that window for a
+    /// position `pos` reported by the window showing `mon` (whose remote area is `area`).
+    fn span_target(&self, mon: Option<usize>, area: Bounds<Pixels>, pos: Point<Pixels>) -> (Option<usize>, Bounds<Pixels>, Point<Pixels>) {
+        let unchanged = (mon, area, pos);
+        let Some(m) = mon.filter(|_| self.span) else { return unchanged };
+        let d = &self.local_displays;
+        let Some(src) = d.get(m) else { return unchanged };
+        // Every spanning window is full screen, so its origin is its display's.
+        let (gx, gy) = (src.x as f32 + f32::from(pos.x), src.y as f32 + f32::from(pos.y));
+        let inside = |r: &rdp::MonitorRect| gx >= r.x as f32 && gy >= r.y as f32 && gx < r.x as f32 + r.w as f32 && gy < r.y as f32 + r.h as f32;
+        let Some(j) = d.iter().position(inside) else { return unchanged };
+        let shown = self.active_session().map_or(false, |s| s.tiles.iter().any(|t| t.monitor == j));
+        if j == m || !shown {
+            return unchanged;
+        }
+        let t = d[j];
+        let local = point(px(gx - t.x as f32), px(gy - t.y as f32));
+        let a = if j == self.span_main { self.area.get() } else { Bounds::new(point(px(0.0), px(0.0)), size(px(t.w as f32), px(t.h as f32))) };
+        (Some(j), a, local)
+    }
+
     /// The remote position under `pos` (relative to `area`, the window's remote-screen area) when
     /// showing remote monitor `mon` (None: the one shown), and the monitor's offset in the desktop.
     fn remote_xy(&self, mon: Option<usize>, area: Bounds<Pixels>, pos: Point<Pixels>) -> Option<((u16, u16), (u16, u16))> {
@@ -2409,6 +2450,49 @@ fn layout_screens(layout: &[[u32; 4]], w: u32, h: u32) -> Option<Vec<geometry_sc
 /// Local alias so `app.rs` need not import the type with a long path.
 mod geometry_screen {
     pub use crate::rfb::Screen;
+}
+
+/// An invisible element filling its parent that passes every mouse move and release made while a
+/// button is held on the remote to `route` (the app, the window, the position, and the button
+/// released, if any), wherever the pointer is. Element handlers only hear the pointer while it is
+/// over them, but the OS sends a drag to the window it started in even once it has left that
+/// window for another monitor's, and a release lost that way left the button held on the remote.
+pub fn held_mouse(app: WeakEntity<App>, route: impl Fn(&mut App, &Window, Point<Pixels>, Option<u8>, Option<bool>) + 'static) -> impl IntoElement {
+    let route = Rc::new(route);
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let (a, r) = (app.clone(), route.clone());
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    let _ = a.update(cx, |this, _| {
+                        if this.buttons != 0 {
+                            r(this, window, ev.position, None, None);
+                        }
+                    });
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                let mask = match ev.button {
+                    MouseButton::Left => 1,
+                    MouseButton::Middle => 2,
+                    MouseButton::Right => 4,
+                    _ => 0,
+                };
+                if phase == DispatchPhase::Capture {
+                    let _ = app.update(cx, |this, _| {
+                        if this.buttons & mask != 0 {
+                            route(this, window, ev.position, Some(mask), Some(false));
+                        }
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// A scroll event's movement in pixels, positive being up and left. A wheel line counts as 40

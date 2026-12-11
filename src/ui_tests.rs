@@ -560,6 +560,35 @@ fn clicking_the_remote_picture_sends_mouse_buttons(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_drag_released_outside_the_window_lets_go_of_the_button(cx: &mut TestAppContext) {
+    use gpui::{point, px, Modifiers, MouseButton};
+    // The OS sends a drag that leaves the window (for another monitor's window when spanning)
+    // to the window it started in; the release used to be dropped, leaving the button held.
+    cx.executor().allow_parking();
+    let (port, rx) = fake_mac(64, 36, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected frame", |a| a.sessions["c1"].status == Status::Connected && !a.sessions["c1"].tiles.is_empty());
+    draw(cx);
+    let area = view.read_with(cx, |a, _| a.area.get());
+    let outside = point(area.right() + px(200.0), area.center().y);
+    cx.simulate_mouse_down(area.center(), MouseButton::Left, Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
+    view.read_with(cx, |a, _| assert_eq!(a.buttons, 0, "the release outside the window must let go of the button"));
+    let end = Instant::now() + Duration::from_secs(5);
+    let (mut down, mut up) = (false, false);
+    while Instant::now() < end && !(down && up) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            down |= v.windows(2).any(|w| w == [5, 1]);
+            up |= down && v.windows(2).any(|w| w == [5, 0]);
+        }
+    }
+    assert!(down && up, "the remote must see the press and the release");
+}
+
+#[gpui::test]
 fn mouse_wheel_sends_horizontal_and_vertical_input(cx: &mut TestAppContext) {
     // Real threads (the fake Mac, the update check) wake the UI.
     cx.executor().allow_parking();
