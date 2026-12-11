@@ -33,8 +33,9 @@ impl CommandKey {
 pub enum WindowsKeys {
     /// Ctrl is Ctrl, and Command (Mac) or the Windows key is the Windows key.
     AsPressed,
-    /// Command (Mac) or the Windows key is Ctrl, so Cmd+C / Cmd+V copy and paste as on a
-    /// Mac; Ctrl becomes the Windows key.
+    /// Command (Mac) or the Windows key is Ctrl too, so Cmd+C / Cmd+V copy and paste as on a
+    /// Mac while Ctrl+C / Ctrl+V still work as on Windows. The Windows key itself is on the
+    /// Keys menu.
     CommandIsCtrl,
 }
 
@@ -44,7 +45,7 @@ impl WindowsKeys {
         match (self, cfg!(target_os = "macos")) {
             (Self::CommandIsCtrl, true) => "Command is Ctrl (Cmd+C, Cmd+V… as on a Mac)",
             (Self::AsPressed, true) => "Keys as pressed (Command is the Windows key)",
-            (Self::CommandIsCtrl, false) => "Swap Ctrl and the Windows key",
+            (Self::CommandIsCtrl, false) => "The Windows key is Ctrl too",
             (Self::AsPressed, false) => "Keys as pressed",
         }
     }
@@ -169,8 +170,11 @@ impl Settings {
     /// Which modifier keys to send to the remote, given the local state: (Control, and
     /// Command on a Mac or the Windows key on a PC). `windows` is a Remote Desktop session.
     pub fn remote_modifiers(&self, local_ctrl: bool, local_super: bool, windows: bool) -> (bool, bool) {
-        let swap = if windows { self.windows_keys == WindowsKeys::CommandIsCtrl } else { self.command_key == CommandKey::CtrlIsCommand };
-        if swap { (local_super, local_ctrl) } else { (local_ctrl, local_super) }
+        if windows {
+            // Both keys are Ctrl: Windows users keep pressing Control, Mac users Command.
+            return if self.windows_keys == WindowsKeys::CommandIsCtrl { (local_ctrl || local_super, false) } else { (local_ctrl, local_super) };
+        }
+        if self.command_key == CommandKey::CtrlIsCommand { (local_super, local_ctrl) } else { (local_ctrl, local_super) }
     }
 }
 
@@ -248,7 +252,8 @@ mod tests {
     fn command_is_ctrl_for_windows_sessions() {
         let s = Settings { windows_keys: WindowsKeys::CommandIsCtrl, ..Settings::default() };
         assert_eq!(s.remote_modifiers(false, true, true), (true, false), "Cmd+C is Ctrl+C on Windows");
-        assert_eq!(s.remote_modifiers(true, false, true), (false, true), "Ctrl is the Windows key");
+        assert_eq!(s.remote_modifiers(true, false, true), (true, false), "Ctrl+C is still Ctrl+C");
+        assert_eq!(s.remote_modifiers(true, true, true), (true, false));
         assert_eq!(s.remote_modifiers(false, true, false), (false, true), "Mac sessions keep Command");
         assert_eq!(Settings::default().windows_keys == WindowsKeys::CommandIsCtrl, cfg!(target_os = "macos"));
     }

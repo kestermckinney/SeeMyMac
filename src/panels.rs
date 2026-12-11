@@ -261,7 +261,7 @@ impl App {
                     .child(form_row("Mac and VNC sessions", self.settings_cycle("s-cmd", &CommandKey::ALL, st.command_key, |c| c.label().to_string(), |s, v| s.command_key = v, cx)))
                     .child(form_row("Windows sessions (RDP)", self.settings_cycle("s-winkeys", &WindowsKeys::ALL, st.windows_keys, |c| c.label().to_string(), |s, v| s.windows_keys = v, cx)))
                     .child(div().pl(px(202.0)).pb(px(6.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(format!(
-                        "A Mac's shortcuts use Command where Windows uses Ctrl. With Command is Ctrl, {local_cmd}+C, +V, +X, +Z, +A and the rest copy, paste and undo on Windows as they do here, and {local_ctrl} is sent as the Windows key."
+                        "A Mac's shortcuts use Command where Windows uses Ctrl. With Command is Ctrl, {local_cmd}+C, +V, +X, +Z, +A and the rest copy, paste and undo on Windows as they do here, and {local_ctrl}+C and the rest still work as on Windows. The Windows key is on the Keys menu."
                     )))
                     .child(form_row(
                         "System shortcuts",
