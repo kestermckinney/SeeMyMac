@@ -587,7 +587,8 @@ impl App {
                 // remote screen under it can be used. Both finish in `pull_drag_overlay`.
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.pull_drag = Some((f32::from(ev.position.x), this.pull_offset(), false));
+                    this.pull_offset = this.pull_offset();
+                    this.pull_drag = Some((f32::from(ev.position.x), this.pull_offset, false));
                     cx.notify();
                 }))
                 // Measures the tab (inside its 1px side borders, hence the + 2).
@@ -606,10 +607,15 @@ impl App {
         )
     }
 
-    /// The pull tab's offset from the centre, kept so the whole tab stays on screen.
+    /// The pull tab's offset from the centre: where it is being slid, else where the active
+    /// connection keeps it; clamped so the whole tab stays on screen.
     pub(crate) fn pull_offset(&self) -> f32 {
         let max = ((f32::from(self.area.get().size.width) - self.pull_width.get()) / 2.0).max(0.0);
-        self.pull_offset.clamp(-max, max)
+        let off = match self.active_conn() {
+            Some(c) if self.pull_drag.is_none() => c.pull_offset,
+            _ => self.pull_offset,
+        };
+        off.clamp(-max, max)
     }
 
     /// Covers the remote area while the pull tab is pressed, so the pointer's moves slide the
@@ -627,7 +633,9 @@ impl App {
                 let Some((x0, off0, moved)) = this.pull_drag else { return };
                 if ev.pressed_button != Some(MouseButton::Left) {
                     // Released outside the window.
-                    this.pull_drag = None;
+                    if this.pull_drag.take().is_some_and(|d| d.2) {
+                        this.save_pull_offset();
+                    }
                 } else {
                     let dx = f32::from(ev.position.x) - x0;
                     let moved = moved || dx.abs() > 4.0;
@@ -640,8 +648,10 @@ impl App {
                 cx.notify();
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if let Some((_, _, false)) = this.pull_drag.take() {
-                    this.st.pinned = true;
+                match this.pull_drag.take() {
+                    Some((_, _, false)) => this.st.pinned = true,
+                    Some((_, _, true)) => this.save_pull_offset(),
+                    None => {}
                 }
                 cx.notify();
             }))
@@ -858,7 +868,7 @@ impl App {
         }
 
         let action = |id: &'static str, text: &'static str, hint: SharedString| {
-            row_base(ElementId::from(id)).child(svg().path(match id { "act-new" => "ui/new.svg", "act-manage" => "ui/connections.svg", "act-getfile" => "ui/download.svg", _ => "ui/settings.svg" }).size(px(18.0)).text_color(rgb(TEXT))).child(div().flex_1().child(text)).child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(hint))
+            row_base(ElementId::from(id)).child(svg().path(match id { "act-new" => "ui/new.svg", "act-manage" => "ui/connections.svg", "act-getfile" => "ui/download.svg", "act-about" => "ui/info.svg", _ => "ui/settings.svg" }).size(px(18.0)).text_color(rgb(TEXT))).child(div().flex_1().child(text)).child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(hint))
         };
 
         div()
@@ -1541,6 +1551,7 @@ impl AssetSource for Assets {
             "ui/connections.svg" => Some(include_bytes!("../assets/ui/connections.svg").as_slice().into()),
             "ui/download.svg" => Some(include_bytes!("../assets/ui/download.svg").as_slice().into()),
             "ui/settings.svg" => Some(include_bytes!("../assets/ui/settings.svg").as_slice().into()),
+            "ui/info.svg" => Some(include_bytes!("../assets/ui/info.svg").as_slice().into()),
             "ui/exit.svg" => Some(include_bytes!("../assets/ui/exit.svg").as_slice().into()),
             "ui/keys.svg" => Some(include_bytes!("../assets/ui/keys.svg").as_slice().into()),
             "ui/scale.svg" => Some(include_bytes!("../assets/ui/scale.svg").as_slice().into()),

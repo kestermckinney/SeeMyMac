@@ -234,6 +234,10 @@ pub struct Connection {
     /// RDP only: run just this program (a path, or `||alias` for a published RemoteApp) instead of the desktop.
     #[serde(default)]
     pub remote_app: String,
+    /// Where the unpinned toolbar's pull tab was slid to, in pixels from the window's centre
+    /// (kept on screen when the window is narrower).
+    #[serde(default)]
+    pub pull_offset: f32,
 }
 
 impl Connection {
@@ -263,6 +267,7 @@ impl Connection {
             display_layout: vec![],
             gateway: String::new(),
             remote_app: String::new(),
+            pull_offset: 0.0,
         }
     }
 

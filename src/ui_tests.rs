@@ -1514,3 +1514,37 @@ fn command_is_ctrl_for_windows_sessions(cx: &mut TestAppContext) {
     assert!(done(&seen), "Cmd+C should arrive as Ctrl+C{}: {seen:?}", if cfg!(target_os = "macos") { ", with C released at once" } else { "" });
     assert!(!seen.windows(8).any(|w| w == [4, 1, 0, 0, 0, 0, 0xff, 0xeb]), "and Command should not arrive as the Windows key");
 }
+
+#[gpui::test]
+fn pull_tab_position_is_kept_with_the_connection(cx: &mut TestAppContext) {
+    use gpui::{point, px, Modifiers, MouseButton};
+    let (port, _rx) = fake_mac(64, 36, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected", |a| a.sessions["c1"].status == Status::Connected);
+    view.update(cx, |a, _| a.st.pinned = false);
+    draw(cx);
+    let b = cx.debug_bounds("pulltab").expect("pull tab painted");
+
+    let p = b.center();
+    cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_move(point(p.x - px(50.0), p.y), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(point(p.x - px(50.0), p.y), MouseButton::Left, Modifiers::default());
+    draw(cx);
+    view.read_with(cx, |a, _| assert_eq!(a.store.get("c1").unwrap().pull_offset, -50.0, "the slide is saved with the connection"));
+
+    // Whatever the app last slid (another connection, say), this connection's tab comes back
+    // where it was left, and a click there still pins without moving it.
+    view.update(cx, |a, _| a.pull_offset = 120.0);
+    draw(cx);
+    assert_eq!(cx.debug_bounds("pulltab").unwrap().left(), b.left() - px(50.0));
+    let p = cx.debug_bounds("pulltab").unwrap().center();
+    cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    view.read_with(cx, |a, _| {
+        assert!(a.st.pinned);
+        assert_eq!(a.store.get("c1").unwrap().pull_offset, -50.0);
+    });
+}

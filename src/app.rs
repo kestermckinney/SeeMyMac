@@ -239,7 +239,8 @@ pub struct App {
     pub window_drags: u32,
     pub corner_radius: f32,
     /// How far the unpinned toolbar's pull tab has been slid from the centre (px), so the
-    /// remote screen's top edge under it can be reached.
+    /// remote screen's top edge under it can be reached: while sliding it, and when no
+    /// connection is open. Otherwise the active connection's saved `pull_offset` is used.
     pub pull_offset: f32,
     /// A pull-tab press in progress: the pointer's starting x, the offset then, and whether it
     /// has moved far enough to count as a slide rather than a click.
@@ -1567,6 +1568,16 @@ impl App {
             vault::delete(&id);
         }
         cx.notify();
+    }
+
+    /// A slide of the pull tab ended: remember where it is with the active connection.
+    pub fn save_pull_offset(&mut self) {
+        let off = self.pull_offset;
+        let Some(id) = self.st.active.clone() else { return };
+        if let Some(c) = self.store.get_mut(&id).filter(|c| c.pull_offset != off) {
+            c.pull_offset = off;
+            self.persist();
+        }
     }
 
     fn persist(&self) {
