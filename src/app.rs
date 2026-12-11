@@ -264,6 +264,8 @@ pub struct App {
     local_display_ids: Vec<DisplayId>,
     pub held_keys: HashMap<String, u32>,
     pub buttons: u8,
+    /// Scrolling gathered toward the next wheel notch sent to the remote.
+    wheel: WheelAccum,
     /// Last key press or click forwarded, to log display latency right after it.
     last_input: Option<Instant>,
     /// When this PC's clipboard was last checked for text to send.
@@ -368,6 +370,7 @@ impl App {
             local_displays: Vec::new(),
             held_keys: HashMap::new(),
             buttons: 0,
+            wheel: WheelAccum::default(),
             last_input: None,
             clip_checked: Instant::now(),
             shortcuts: None,
@@ -2030,9 +2033,10 @@ impl App {
         let ((x, y), (ox, oy)) = self.remote_xy(mon, area, pos).unwrap_or(((0, 0), self.active_session().map_or((0, 0), |s| s.offset)));
         let (x, y) = (x + ox, y + oy);
         // RFB wheel buttons 4–7 represent up, down, left, and right.
-        for (delta, positive, negative) in [(dy, 8, 16), (dx, 32, 64)] {
-            if delta != 0.0 {
-                let mask = if delta > 0.0 { positive } else { negative };
+        let (nx, ny) = self.wheel.notches(dx, dy, Instant::now());
+        for (n, positive, negative) in [(ny, 8, 16), (nx, 32, 64)] {
+            let mask = if n > 0 { positive } else { negative };
+            for _ in 0..n.unsigned_abs() {
                 self.send(Input::Pointer { x, y, buttons: b | mask });
                 self.send(Input::Pointer { x, y, buttons: b });
             }
@@ -2325,6 +2329,91 @@ fn layout_screens(layout: &[[u32; 4]], w: u32, h: u32) -> Option<Vec<geometry_sc
 /// Local alias so `app.rs` need not import the type with a long path.
 mod geometry_screen {
     pub use crate::rfb::Screen;
+}
+
+/// A scroll event's movement in pixels, positive being up and left. A wheel line counts as 40
+/// pixels, and any part of a line as a whole one: macOS can report a slow click of a plain mouse
+/// wheel as a tenth of a line, which must still move the remote.
+pub fn wheel_pixels(delta: ScrollDelta) -> (f32, f32) {
+    let line = |l: f32| if l == 0.0 { 0.0 } else { l.signum() * l.abs().max(1.0) * WheelAccum::STEP };
+    match delta {
+        ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+        ScrollDelta::Lines(l) => (line(l.x), line(l.y)),
+    }
+}
+
+/// Turns wheel and trackpad scrolling (in pixels; a wheel line counts as 40) into whole wheel
+/// notches. A trackpad reports a swipe as dozens of events of a few pixels each, so sending a
+/// notch for every event scrolled the remote far too fast.
+#[derive(Default)]
+struct WheelAccum {
+    x: f32,
+    y: f32,
+    last: Option<Instant>,
+}
+
+impl WheelAccum {
+    /// Pixels of scrolling for one notch: one line of a mouse wheel.
+    const STEP: f32 = 40.0;
+    /// At most this many notches for one event, however fast the scroll.
+    const MAX: i32 = 10;
+
+    /// Adds one event's scrolling and returns the notches it completes (positive is up or
+    /// left). What is left over waits for the next event, unless the scroll pauses or turns.
+    fn notches(&mut self, dx: f32, dy: f32, now: Instant) -> (i32, i32) {
+        if self.last.map_or(true, |t| now.saturating_duration_since(t) > Duration::from_millis(500)) {
+            (self.x, self.y) = (0.0, 0.0);
+        }
+        self.last = Some(now);
+        let take = |acc: &mut f32, d: f32| {
+            if d * *acc < 0.0 {
+                *acc = 0.0;
+            }
+            *acc += d;
+            let n = (*acc / Self::STEP).trunc().clamp(-(Self::MAX as f32), Self::MAX as f32) as i32;
+            *acc = if n.abs() == Self::MAX { 0.0 } else { *acc - n as f32 * Self::STEP };
+            n
+        };
+        (take(&mut self.x, dx), take(&mut self.y, dy))
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::WheelAccum;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_wheel_line_is_one_notch() {
+        let mut w = WheelAccum::default();
+        let t = Instant::now();
+        assert_eq!(w.notches(0.0, 40.0, t), (0, 1));
+        assert_eq!(w.notches(-40.0, -40.0, t), (-1, -1));
+        assert_eq!(w.notches(0.0, 120.0, t), (0, 3));
+        assert_eq!(w.notches(0.0, 4000.0, t), (0, WheelAccum::MAX));
+        assert_eq!(w.notches(0.0, 0.0, t), (0, 0));
+    }
+
+    #[test]
+    fn trackpad_pixels_add_up_to_notches() {
+        let mut w = WheelAccum::default();
+        let t = Instant::now();
+        // A swipe of 50 events of 4 px is 200 px: five notches, not fifty.
+        let total: i32 = (0..50).map(|i| w.notches(0.3, 4.0, t + Duration::from_millis(i * 8)).1).sum();
+        assert_eq!(total, 5);
+        // The sideways drift that comes with it adds up to nothing.
+        assert_eq!(w.notches(0.3, 0.0, t + Duration::from_millis(400)).0, 0);
+    }
+
+    #[test]
+    fn turning_or_pausing_drops_what_is_left() {
+        let mut w = WheelAccum::default();
+        let t = Instant::now();
+        assert_eq!(w.notches(0.0, 30.0, t), (0, 0));
+        assert_eq!(w.notches(0.0, -40.0, t), (0, -1));
+        assert_eq!(w.notches(0.0, 30.0, t), (0, 0));
+        assert_eq!(w.notches(0.0, 30.0, t + Duration::from_secs(1)), (0, 0));
+    }
 }
 
 #[cfg(test)]

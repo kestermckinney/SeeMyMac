@@ -1419,18 +1419,7 @@ impl Render for App {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| this.pointer(ev.position, None, None)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths.paths().to_vec(), cx)))
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                let dy = match ev.delta {
-                    ScrollDelta::Pixels(p) => f32::from(p.y),
-                    ScrollDelta::Lines(l) => l.y,
-                };
-                let dx = match ev.delta {
-                    ScrollDelta::Pixels(p) => f32::from(p.x),
-                    ScrollDelta::Lines(l) => l.x * 40.0,
-                };
-                let dy = match ev.delta {
-                    ScrollDelta::Pixels(_) => dy,
-                    ScrollDelta::Lines(_) => dy * 40.0,
-                };
+                let (dx, dy) = crate::app::wheel_pixels(ev.delta);
                 if this.scroll_wheel(ev.position, dx, dy, ev.modifiers.shift) {
                     cx.notify();
                 }

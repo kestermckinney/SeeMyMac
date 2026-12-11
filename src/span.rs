@@ -2,7 +2,7 @@
 //! remote monitor that matches its own display, and one of these covers each other
 //! local display with the remote monitor of the same number. Input goes to the app.
 
-use gpui::{prelude::*, div, img, point, px, rgb, AnyWindowHandle, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ModifiersChangedEvent, ObjectFit, Render, ScrollDelta, ScrollWheelEvent, Window};
+use gpui::{prelude::*, div, img, point, px, rgb, AnyWindowHandle, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ModifiersChangedEvent, ObjectFit, Render, ScrollWheelEvent, Window};
 
 use crate::{app::App, geometry};
 
@@ -82,10 +82,7 @@ impl Render for SpanScreen {
                 this.app.update(cx, |app, _| app.pointer_at(Some(m), a, ev.position, None, None));
             }))
             .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, window, cx| {
-                let (dx, dy) = match ev.delta {
-                    ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
-                    ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
-                };
+                let (dx, dy) = crate::app::wheel_pixels(ev.delta);
                 let a = Self::area(window);
                 let shift = ev.modifiers.shift;
                 this.app.update(cx, |app, cx| {
