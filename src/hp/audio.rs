@@ -7,6 +7,7 @@
 //! server, including inside a Flatpak with `--socket=pulseaudio`), or failing
 //! that through `paplay`, `pw-play` or `aplay`.
 //! Windows plays through the default multimedia output using shared-mode WASAPI.
+//! macOS plays through an AudioToolbox audio queue on the default output device.
 //!
 //! Audio is best-effort: without a sound server the session carries on silently.
 
@@ -30,7 +31,10 @@ const LATENCY_MS: u32 = 60;
 #[cfg(windows)]
 #[path = "audio_windows.rs"]
 mod platform;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "audio_mac.rs"]
+mod platform;
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "audio_pulse.rs"]
 mod platform;
 use platform::Output;

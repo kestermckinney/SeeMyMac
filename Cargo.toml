@@ -31,7 +31,8 @@ hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 plist = "1"
 # Remote audio (src/hp/audio.rs): a pure-Rust AAC-ELD decoder, so no system
-# libfdk-aac is needed. Playback uses WASAPI on Windows and libpulse on Linux.
+# libfdk-aac is needed. Playback uses WASAPI on Windows, libpulse on Linux and
+# AudioToolbox (a system framework, no crate) on macOS.
 fdk-aac-rs = { version = "0.1", default-features = false, features = ["decoder"] }
 libloading = "0.8"
 socket2 = "0.5"

@@ -106,7 +106,7 @@ and supports:
   Mac, and Control is sent as the Windows key (Settings → Keyboard → Windows sessions);
 - clipboard text in both directions, and files: drop files or folders onto the window to copy them to
   the server, and files copied on the server are saved to the download folder;
-- audio playback (PCM, through the same PulseAudio/PipeWire or WASAPI output as Apple HP);
+- audio playback (PCM, through the same PulseAudio/PipeWire, WASAPI or macOS output as Apple HP);
 - the remote desktop following the window size (Display Control), and "Span all local monitors",
   which asks the server for the same monitor layout as this computer;
 - on Linux and macOS, the connection's *Local drives* setting, which shares the Downloads folder (the home folder if
@@ -208,7 +208,8 @@ pure-Rust decoder built into SeeMyMac, so no system codec is needed (Fedora's
 libpulse-simple on Linux, falling back to `paplay`, `pw-play` or `aplay`; a Flatpak needs
 `--socket=pulseaudio`. Windows uses native shared-mode WASAPI on the default
 multimedia output, with automatic format conversion and a 60 ms target buffer.
-No external audio player or codec is required on Windows. If the output device
+No external audio player or codec is required on Windows. macOS plays through an
+AudioToolbox audio queue on the default output device chosen in System Settings → Sound. If the output device
 is unavailable or disconnects, the screen-sharing session continues silently.
 `SEEMYMAC_NO_AUDIO=1` turns audio off.
 
