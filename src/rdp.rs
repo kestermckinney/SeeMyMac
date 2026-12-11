@@ -1420,6 +1420,8 @@ struct Sound {
     opening: Option<Receiver<Option<PcmPlayer>>>,
     formats: Vec<AudioFormat>,
     waves: u64,
+    /// Turns the format the server sends into what the player plays.
+    convert: Option<(AudioFormat, Resampler)>,
 }
 
 fn open_audio() -> Receiver<Option<PcmPlayer>> {
@@ -1439,8 +1441,74 @@ impl std::fmt::Debug for Sound {
 impl Sound {
     fn new(opening: Receiver<Option<PcmPlayer>>) -> Self {
         let pcm = |rate: u32| AudioFormat { format: WaveFormat::PCM, n_channels: 2, n_samples_per_sec: rate, n_avg_bytes_per_sec: rate * 4, n_block_align: 4, bits_per_sample: 16, data: None };
-        // Only the rate the output plays at, so no resampling is needed.
-        Self { player: None, opening: Some(opening), formats: vec![pcm(PcmPlayer::RATE)], waves: 0 }
+        Self { player: None, opening: Some(opening), formats: vec![pcm(PcmPlayer::RATE), pcm(44_100)], waves: 0, convert: None }
+    }
+}
+
+/// The server's 16-bit PCM formats, best first: the player's own rate, then the highest rate,
+/// stereo before mono. Windows usually offers 44.1 kHz and not 48 kHz, and only formats it
+/// offered may be chosen (anything else leaves the session silent).
+fn choose_pcm(server: &[AudioFormat]) -> Vec<AudioFormat> {
+    let mut pcm: Vec<AudioFormat> = server.iter().filter(|f| f.format == WaveFormat::PCM && f.bits_per_sample == 16 && matches!(f.n_channels, 1 | 2) && f.n_samples_per_sec >= 8_000).cloned().collect();
+    pcm.sort_by_key(|f| (f.n_samples_per_sec != PcmPlayer::RATE, std::cmp::Reverse(f.n_samples_per_sec), f.n_channels != 2));
+    pcm.dedup_by(|a, b| a.n_samples_per_sec == b.n_samples_per_sec && a.n_channels == b.n_channels);
+    pcm
+}
+
+/// Converts 16-bit PCM at any rate, mono or stereo, to the player's 48 kHz stereo by linear
+/// interpolation, carrying its position across blocks so there are no clicks between them.
+struct Resampler {
+    rate: u32,
+    channels: u16,
+    /// The last frame of the previous block.
+    prev: [i16; 2],
+    /// Where the next output frame falls, in input frames, counted from `prev` (0).
+    pos: f64,
+}
+
+impl Resampler {
+    fn new(f: &AudioFormat) -> Self {
+        Self { rate: f.n_samples_per_sec, channels: f.n_channels, prev: [0, 0], pos: 1.0 }
+    }
+
+    fn convert(&mut self, data: &[u8]) -> Vec<u8> {
+        let ch = usize::from(self.channels.max(1));
+        let frames: Vec<[i16; 2]> = data
+            .chunks_exact(2 * ch)
+            .map(|f| {
+                let l = i16::from_le_bytes([f[0], f[1]]);
+                let r = if ch > 1 { i16::from_le_bytes([f[2], f[3]]) } else { l };
+                [l, r]
+            })
+            .collect();
+        let mut out = Vec::with_capacity(frames.len() * 4 * PcmPlayer::RATE as usize / self.rate.max(1) as usize + 8);
+        if self.rate == PcmPlayer::RATE {
+            for [l, r] in &frames {
+                out.extend(l.to_le_bytes());
+                out.extend(r.to_le_bytes());
+            }
+            return out;
+        }
+        let n = frames.len();
+        if n == 0 {
+            return out;
+        }
+        let step = self.rate as f64 / PcmPlayer::RATE as f64;
+        // Input frame k is `prev` for k = 0 and frames[k - 1] after it.
+        while self.pos < n as f64 {
+            let i = self.pos as usize;
+            let t = self.pos - i as f64;
+            let a = if i == 0 { self.prev } else { frames[i - 1] };
+            let b = frames[i];
+            for c in 0..2 {
+                let v = a[c] as f64 + (b[c] as f64 - a[c] as f64) * t;
+                out.extend((v.round() as i16).to_le_bytes());
+            }
+            self.pos += step;
+        }
+        self.pos -= n as f64;
+        self.prev = frames[n - 1];
+        out
     }
 }
 
@@ -1449,7 +1517,18 @@ impl RdpsndClientHandler for Sound {
         &self.formats
     }
 
-    fn wave(&mut self, _: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
+    fn choose_formats(&self, server: &[AudioFormat]) -> Vec<AudioFormat> {
+        let chosen = choose_pcm(server);
+        let describe = |fs: &[AudioFormat]| fs.iter().map(|f| format!("{:?} {} Hz x{} {}-bit", f.format, f.n_samples_per_sec, f.n_channels, f.bits_per_sample)).collect::<Vec<_>>().join(", ");
+        if chosen.is_empty() {
+            log::warn!("RDP audio: the server offers no 16-bit PCM format this client plays ({}); the session will be silent", describe(server));
+        } else {
+            log::info!("RDP audio: playing {} (the server offers {} formats)", describe(&chosen[..1]), server.len());
+        }
+        chosen
+    }
+
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
         self.waves += 1;
         if self.waves == 1 || self.waves % 500 == 0 {
             log::debug!("RDP audio: {} wave blocks received ({} bytes in the latest)", self.waves, data.len());
@@ -1468,7 +1547,13 @@ impl RdpsndClientHandler for Sound {
             }
         }
         if let Some(p) = &self.player {
-            p.push(data.into_owned());
+            if self.convert.as_ref().map_or(true, |(f, _)| f != format) {
+                log::info!("RDP audio: receiving {} Hz x{} PCM", format.n_samples_per_sec, format.n_channels);
+                self.convert = Some((format.clone(), Resampler::new(format)));
+            }
+            if let Some((_, r)) = &mut self.convert {
+                p.push(r.convert(&data));
+            }
         }
     }
 
@@ -1560,6 +1645,49 @@ fn redirection(cfg: &Config) -> Result<Option<RdpdrChannel>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audio_takes_a_pcm_format_the_server_offers() {
+        use super::{choose_pcm, AudioFormat, WaveFormat};
+        let f = |format, rate: u32, ch: u16, bits: u16| AudioFormat { format, n_channels: ch, n_samples_per_sec: rate, n_avg_bytes_per_sec: rate * u32::from(ch) * u32::from(bits) / 8, n_block_align: ch * bits / 8, bits_per_sample: bits, data: None };
+        // What Windows typically offers: no 48 kHz PCM.
+        let windows = [f(WaveFormat::AAC_MS, 44_100, 2, 16), f(WaveFormat::PCM, 22_050, 2, 16), f(WaveFormat::PCM, 44_100, 1, 16), f(WaveFormat::PCM, 44_100, 2, 16), f(WaveFormat::PCM, 44_100, 2, 8)];
+        let chosen = choose_pcm(&windows);
+        assert_eq!(chosen[0], windows[3], "44.1 kHz stereo first");
+        assert_eq!(chosen.len(), 3);
+        assert!(chosen.iter().all(|c| windows.contains(c)), "only formats the server offered");
+        let with_48 = [f(WaveFormat::PCM, 44_100, 2, 16), f(WaveFormat::PCM, 48_000, 2, 16)];
+        assert_eq!(choose_pcm(&with_48)[0].n_samples_per_sec, 48_000, "the player's own rate wins");
+        assert!(choose_pcm(&[f(WaveFormat::AAC_MS, 44_100, 2, 16)]).is_empty());
+    }
+
+    #[test]
+    fn audio_is_resampled_to_48_khz_stereo() {
+        use super::{AudioFormat, Resampler, WaveFormat};
+        let fmt = |rate: u32, ch: u16| AudioFormat { format: WaveFormat::PCM, n_channels: ch, n_samples_per_sec: rate, n_avg_bytes_per_sec: rate * u32::from(ch) * 2, n_block_align: ch * 2, bits_per_sample: 16, data: None };
+        let pcm = |v: &[i16]| v.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
+        let samples = |b: &[u8]| b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect::<Vec<i16>>();
+
+        // 48 kHz stereo passes through unchanged.
+        let data = pcm(&[1, 2, 3, 4]);
+        assert_eq!(Resampler::new(&fmt(48_000, 2)).convert(&data), data);
+
+        // One second of 44.1 kHz mono, in uneven blocks, is one second at 48 kHz, both channels
+        // equal, and a steady ramp stays a ramp across block edges (no clicks).
+        let mut r = Resampler::new(&fmt(44_100, 1));
+        let input: Vec<i16> = (0..44_100).map(|i| (i % 20_000) as i16).collect();
+        let mut out = vec![];
+        for block in input.chunks(1_237) {
+            out.extend(samples(&r.convert(&pcm(block))));
+        }
+        let frames = out.len() / 2;
+        assert!((47_990..=48_010).contains(&frames), "{frames} frames for one second");
+        assert!(out.chunks(2).all(|f| f[0] == f[1]), "mono goes to both channels");
+        let lefts: Vec<i16> = out.chunks(2).map(|f| f[0]).collect();
+        for w in lefts.windows(2).take(18_000) {
+            assert!((0..=1).contains(&(w[1] - w[0])), "smooth ramp: {} then {}", w[0], w[1]);
+        }
+    }
+
 
     #[test]
     fn rejected_credssp_sign_in_reads_as_a_login_problem() {
