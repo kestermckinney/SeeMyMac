@@ -1,0 +1,33 @@
+name: Windows tests
+
+# Builds and tests on Windows for every push and pull request, so a change that breaks the
+# Windows build shows up here rather than in the much longer tagged installer build.
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v7
+      # gpui needs Rust 1.100 or newer (Cargo.toml's rust-version); the runner's own may be older.
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default 1.100.0
+      # Finds fxc.exe for gpui's shaders, then runs cargo test --locked --all-targets.
+      - name: Run Windows tests
+        shell: pwsh
+        run: ./tools/build-windows.ps1 -Test
