@@ -76,11 +76,11 @@ impl Render for SpanScreen {
                 });
             }))
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, window, cx| {
-                let (dx, dy) = crate::app::wheel_pixels(ev.delta);
+                let delta = ev.delta;
                 let a = Self::area(window);
                 let shift = ev.modifiers.shift;
                 this.app.update(cx, |app, cx| {
-                    if app.scroll_wheel_at(Some(m), a, ev.position, dx, dy, shift) {
+                    if app.scroll_wheel_at(Some(m), a, ev.position, delta, shift) {
                         cx.notify();
                     }
                 });

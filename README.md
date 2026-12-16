@@ -103,7 +103,8 @@ and supports:
 
 - the desktop picture (IronRDP's bitmap codecs), keyboard and mouse including the wheel. On a Mac,
   Command is sent as Ctrl, so Cmd+C, Cmd+V and the rest copy and paste on Windows as they do on the
-  Mac, while Control still works as Ctrl, and the Windows key is on the Keys menu
+  Mac, while Control still works as Ctrl. Tapping Command by itself presses the Windows key (the
+  Start menu, or the Activities overview on a GNOME desktop), which is also on the Keys menu
   (Settings → Keyboard → Windows sessions);
 - clipboard text in both directions, and files: drop files or folders onto the window to copy them to
   the server, and files copied on the server are saved to the download folder;

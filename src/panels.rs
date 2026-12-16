@@ -3,7 +3,7 @@
 
 use crate::app::{App, Field, SettingsTab, UpdateStatus};
 use crate::model::*;
-use crate::settings::{CommandKey, Settings, WindowsKeys, RECONNECT_CHOICES};
+use crate::settings::{scroll_speed_label, CommandKey, Settings, WindowsKeys, RECONNECT_CHOICES, SCROLL_SPEEDS};
 use crate::shortcuts::Action;
 use crate::view::*;
 use gpui::prelude::*;
@@ -261,12 +261,13 @@ impl App {
                     .child(form_row("Mac and VNC sessions", self.settings_cycle("s-cmd", &CommandKey::ALL, st.command_key, |c| c.label().to_string(), |s, v| s.command_key = v, cx)))
                     .child(form_row("Windows sessions (RDP)", self.settings_cycle("s-winkeys", &WindowsKeys::ALL, st.windows_keys, |c| c.label().to_string(), |s, v| s.windows_keys = v, cx)))
                     .child(div().pl(px(202.0)).pb(px(6.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(format!(
-                        "A Mac's shortcuts use Command where Windows uses Ctrl. With Command is Ctrl, {local_cmd}+C, +V, +X, +Z, +A and the rest copy, paste and undo on Windows as they do here, and {local_ctrl}+C and the rest still work as on Windows. The Windows key is on the Keys menu."
+                        "A Mac's shortcuts use Command where Windows uses Ctrl. With Command is Ctrl, {local_cmd}+C, +V, +X, +Z, +A and the rest copy, paste and undo on Windows as they do here, and {local_ctrl}+C and the rest still work as on Windows. Tapping {local_cmd} by itself still presses the Windows key (the Start menu, or Activities on GNOME), which is also on the Keys menu."
                     )))
                     .child(form_row(
                         "System shortcuts",
                         self.settings_cycle("s-syskeys", &[true, false], st.capture_system_keys, |on| if on { "Send to the Mac (Super, Super+Space, Alt+Tab…)".into() } else { "Keep for this PC".into() }, |s, v| s.capture_system_keys = v, cx),
                     ))
+                    .child(form_row("Scroll speed", self.settings_cycle("s-scroll", &SCROLL_SPEEDS, st.scroll_speed, scroll_speed_label, |s, v| s.scroll_speed = v, cx)))
                     .child(form_row(
                         "Zoomed in",
                         self.settings_cycle("s-edge", &[true, false], st.edge_scroll, move |on| if on { "Scroll when the pointer touches a window edge".into() } else { scroll_off.clone() }, |s, v| s.edge_scroll = v, cx),

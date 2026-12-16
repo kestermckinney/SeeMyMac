@@ -74,6 +74,8 @@ pub struct Settings {
     pub capture_system_keys: bool,
     /// While zoomed in, pushing the pointer against a window edge scrolls the picture that way.
     pub edge_scroll: bool,
+    /// How far the remote scrolls for the wheel or touchpad, in percent (one of `SCROLL_SPEEDS`).
+    pub scroll_speed: u32,
     /// Look for a newer SeeMyMac at start-up and every few hours while running, and offer to
     /// install it. "Check for updates" on the About screen works either way.
     pub check_updates: bool,
@@ -101,6 +103,7 @@ impl Default for Settings {
             shortcuts: Shortcuts::default(),
             capture_system_keys: true,
             edge_scroll: true,
+            scroll_speed: 100,
             check_updates: true,
             last_update_check: 0,
             download_dir: "~/Downloads".into(),
@@ -111,6 +114,13 @@ impl Default for Settings {
 }
 
 pub const RECONNECT_CHOICES: [u32; 5] = [0, 1, 3, 5, 10];
+
+/// Settings → Scroll speed, in percent.
+pub const SCROLL_SPEEDS: [u32; 5] = [100, 150, 200, 300, 400];
+
+pub fn scroll_speed_label(p: u32) -> String {
+    if p == 100 { "Normal".into() } else { format!("{}× as fast", p as f32 / 100.0) }
+}
 
 impl Settings {
     pub fn default_path() -> Option<PathBuf> {

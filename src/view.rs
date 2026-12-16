@@ -1433,8 +1433,7 @@ impl Render for App {
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.drop_files(paths.paths().to_vec(), cx)))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                let (dx, dy) = crate::app::wheel_pixels(ev.delta);
-                if this.scroll_wheel(ev.position, dx, dy, ev.modifiers.shift) {
+                if this.scroll_wheel(ev.position, ev.delta, ev.modifiers.shift) {
                     cx.notify();
                 }
             }))

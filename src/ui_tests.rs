@@ -1604,6 +1604,45 @@ fn command_is_ctrl_for_windows_sessions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn command_tapped_alone_is_the_windows_key_when_it_is_ctrl(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the update check) wake the UI.
+    cx.executor().allow_parking();
+    let (port, rx) = fake_mac(32, 18, false);
+    let mut settings = crate::settings::Settings::default();
+    settings.windows_keys = crate::settings::WindowsKeys::CommandIsCtrl;
+    let (view, cx) = cx.add_window_view(|window, cx| App::with_settings(store_with(Some(port)), settings, None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected", |a| a.sessions["c1"].status == Status::Connected);
+    // A Windows PC, or a Linux desktop over Remote Desktop: Command is sent as Ctrl.
+    view.update(cx, |a, _| {
+        let mut c = a.store.get("c1").unwrap().clone();
+        c.proto = Proto::Rdp;
+        a.store.upsert(c);
+    });
+    let mods = |platform| gpui::ModifiersChangedEvent { modifiers: gpui::Modifiers { platform, ..Default::default() }, capslock: gpui::Capslock::default() };
+    for platform in [true, false] {
+        cx.update(|window, cx| view.update(cx, |a, cx| a.on_modifiers(&mods(platform), window, cx)));
+    }
+    let expected = [(1, 0xe3), (0, 0xe3), (1, 0xeb), (0, 0xeb)];
+    let in_order = |bytes: &[u8]| {
+        let mut rest = bytes;
+        expected.iter().all(|&(down, key)| {
+            let Some(pos) = rest.windows(8).position(|w| w == [4, down, 0, 0, 0, 0, 0xff, key]) else { return false };
+            rest = &rest[pos + 8..];
+            true
+        })
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut seen = vec![];
+    while Instant::now() < end && !in_order(&seen) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            seen = v;
+        }
+    }
+    assert!(in_order(&seen), "a lone Command tap should end with a Windows/Super key tap: {seen:?}");
+}
+
+#[gpui::test]
 fn pull_tab_position_is_kept_with_the_connection(cx: &mut TestAppContext) {
     // Real threads (the fake Mac, the update check) wake the UI.
     cx.executor().allow_parking();

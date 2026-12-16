@@ -273,6 +273,12 @@ pub struct App {
     pub buttons: u8,
     /// Scrolling gathered toward the next wheel notch sent to the remote.
     wheel: WheelAccum,
+    /// The local modifiers last seen, to tell when Command (or the Windows key) goes down.
+    local_mods: Modifiers,
+    /// Command or the Windows key went down on its own and nothing has happened since. If it
+    /// comes back up and the remote got it as Ctrl, the remote gets a Windows/Super key tap:
+    /// that opens the Start menu or GNOME's Activities, which a Ctrl tap never would.
+    lone_super: bool,
     /// Last key press or click forwarded, to log display latency right after it.
     last_input: Option<Instant>,
     /// When this PC's clipboard was last checked for text to send.
@@ -380,6 +386,8 @@ impl App {
             held_keys: HashMap::new(),
             buttons: 0,
             wheel: WheelAccum::default(),
+            local_mods: Modifiers::default(),
+            lone_super: false,
             last_input: None,
             clip_checked: Instant::now(),
             shortcuts: None,
@@ -653,6 +661,11 @@ impl App {
     }
 
     pub(crate) fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Command went down and SeeMyMac lost the focus (Cmd+Tab on a Mac): its release, if it
+        // arrives at all, is not a tap meant for the remote.
+        if self.lone_super && cx.active_window().is_none() {
+            self.lone_super = false;
+        }
         self.sync_clipboard(window, cx);
         self.periodic_update_check(cx);
         if self.poll_update(window, cx) {
@@ -1750,6 +1763,7 @@ impl App {
     pub fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        self.lone_super = false;
 
         if let Some(action) = self.recording {
             return self.record_shortcut(action, ev, cx);
@@ -1908,7 +1922,21 @@ impl App {
     }
 
     pub fn on_modifiers(&mut self, ev: &ModifiersChangedEvent, _w: &mut Window, _cx: &mut Context<Self>) {
-        self.sync_modifiers(ev.modifiers);
+        let (was, now) = (self.local_mods, ev.modifiers);
+        self.local_mods = now;
+        let tapped = self.lone_super && was.platform && !now.platform;
+        if was != now {
+            self.lone_super = lone_super_press(was, now, self.held_keys.is_empty() && self.buttons == 0);
+        }
+        self.sync_modifiers(now);
+        if tapped && self.st.view == View::Idle {
+            let windows = self.active_conn().map_or(false, |c| c.proto == Proto::Rdp);
+            if self.settings.remote_modifiers(false, true, windows) == (true, false) {
+                log::debug!("Command tapped on its own: sending the Windows/Super key");
+                self.send(Input::Key { keysym: rfb::KEYSYM_SUPER, down: true });
+                self.send(Input::Key { keysym: rfb::KEYSYM_SUPER, down: false });
+            }
+        }
     }
 
     fn sync_modifiers(&mut self, modifiers: Modifiers) {
@@ -2097,6 +2125,7 @@ impl App {
         // when the picture was built, so mouse moves never wait on its lock.
         if let (Some(mask), Some(d)) = (buttons, down) {
             self.last_input = Some(Instant::now());
+            self.lone_super = false;
             if d {
                 self.buttons |= mask;
             } else {
@@ -2109,13 +2138,15 @@ impl App {
 
     /// Wheel or trackpad over the picture. A zoomed-in picture scrolls (Shift turns a plain
     /// wheel sideways); otherwise the scroll goes to the remote.
-    pub fn scroll_wheel(&mut self, pos: Point<Pixels>, dx: f32, dy: f32, shift: bool) -> bool {
+    pub fn scroll_wheel(&mut self, pos: Point<Pixels>, delta: ScrollDelta, shift: bool) -> bool {
         let mon = self.span.then_some(self.span_main);
         let area = self.area.get();
-        self.scroll_wheel_at(mon, area, pos, dx, dy, shift)
+        self.scroll_wheel_at(mon, area, pos, delta, shift)
     }
 
-    pub fn scroll_wheel_at(&mut self, mon: Option<usize>, area: Bounds<Pixels>, pos: Point<Pixels>, dx: f32, dy: f32, shift: bool) -> bool {
+    pub fn scroll_wheel_at(&mut self, mon: Option<usize>, area: Bounds<Pixels>, pos: Point<Pixels>, delta: ScrollDelta, shift: bool) -> bool {
+        self.lone_super = false;
+        let (dx, dy) = wheel_pixels(delta);
         if self.st.view == View::Idle && self.pan_room_at(mon, area) != (0.0, 0.0) {
             let (px, py) = if shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
             if px != 0.0 || py != 0.0 {
@@ -2123,6 +2154,7 @@ impl App {
                 return true;
             }
         }
+        let (dx, dy) = remote_scroll(delta, self.settings.scroll_speed);
         self.send_scroll_at(mon, area, pos, dx, dy);
         false
     }
@@ -2495,6 +2527,13 @@ pub fn held_mouse(app: WeakEntity<App>, route: impl Fn(&mut App, &Window, Point<
     .size_full()
 }
 
+/// Whether this change of modifiers is Command (or the Windows key) going down by itself, with
+/// no other modifier, key or mouse button held: the start of what may be a lone tap.
+fn lone_super_press(was: Modifiers, now: Modifiers, nothing_held: bool) -> bool {
+    let others = |m: Modifiers| m.control || m.alt || m.shift || m.function;
+    nothing_held && !was.platform && now.platform && !others(was) && !others(now)
+}
+
 /// A scroll event's movement in pixels, positive being up and left. A wheel line counts as 40
 /// pixels, and any part of a line as a whole one: macOS can report a slow click of a plain mouse
 /// wheel as a tenth of a line, which must still move the remote.
@@ -2504,6 +2543,22 @@ pub fn wheel_pixels(delta: ScrollDelta) -> (f32, f32) {
         ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
         ScrollDelta::Lines(l) => (line(l.x), line(l.y)),
     }
+}
+
+/// How far a touchpad pixel from gpui goes toward a wheel notch, relative to a Mac trackpad's.
+/// gpui on Wayland passes on libinput's finger distance times 3, about a third of what it reports
+/// for the same swipe on X11 (where 15 libinput units are 3 lines), and a Linux touchpad has no
+/// momentum to keep a swipe going after the fingers lift, so scrolling a Mac from Linux crawled.
+const TOUCHPAD_SCALE: f32 = if cfg!(target_os = "linux") { 3.0 } else { 1.0 };
+
+/// A scroll event's movement toward the remote's wheel notches, in pixels: `wheel_pixels`, with
+/// a touchpad's movement scaled for this platform and everything for Settings → Scroll speed
+/// (`speed` in percent).
+pub fn remote_scroll(delta: ScrollDelta, speed: u32) -> (f32, f32) {
+    let (dx, dy) = wheel_pixels(delta);
+    let touchpad = if matches!(delta, ScrollDelta::Pixels(_)) { TOUCHPAD_SCALE } else { 1.0 };
+    let f = touchpad * speed.max(1) as f32 / 100.0;
+    (dx * f, dy * f)
 }
 
 /// Turns wheel and trackpad scrolling (in pixels; a wheel line counts as 40) into whole wheel
@@ -2543,8 +2598,39 @@ impl WheelAccum {
 }
 
 #[cfg(test)]
+mod lone_super_tests {
+    use super::lone_super_press;
+    use gpui::Modifiers;
+
+    #[test]
+    fn only_command_by_itself_starts_a_tap() {
+        let none = Modifiers::default();
+        let cmd = Modifiers { platform: true, ..Default::default() };
+        let cmd_shift = Modifiers { platform: true, shift: true, ..Default::default() };
+        let shift = Modifiers { shift: true, ..Default::default() };
+        assert!(lone_super_press(none, cmd, true));
+        assert!(!lone_super_press(none, cmd, false), "a key or mouse button is held");
+        assert!(!lone_super_press(shift, cmd_shift, true), "Shift+Command");
+        assert!(!lone_super_press(cmd, cmd_shift, true));
+        assert!(!lone_super_press(cmd, none, true), "a release is not a press");
+    }
+}
+
+#[cfg(test)]
 mod wheel_tests {
-    use super::WheelAccum;
+    use super::{remote_scroll, WheelAccum, TOUCHPAD_SCALE};
+    use gpui::{point, px, ScrollDelta};
+
+    #[test]
+    fn scroll_speed_and_touchpad_scale_the_distance() {
+        let line = ScrollDelta::Lines(point(0.0, 1.0));
+        assert_eq!(remote_scroll(line, 100), (0.0, 40.0));
+        assert_eq!(remote_scroll(line, 200), (0.0, 80.0));
+        let swipe = ScrollDelta::Pixels(point(px(0.0), px(-10.0)));
+        assert_eq!(remote_scroll(swipe, 100), (0.0, -10.0 * TOUCHPAD_SCALE));
+        assert_eq!(remote_scroll(swipe, 150), (0.0, -15.0 * TOUCHPAD_SCALE));
+    }
+
     use std::time::{Duration, Instant};
 
     #[test]
