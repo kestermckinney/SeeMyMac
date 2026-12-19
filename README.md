@@ -325,5 +325,6 @@ cargo run --features rune-ui --bin see_my_mac_rune
 Set `SEEMYMAC_RUNE_CONNECTION` to an existing Apple HP connection ID to
 view a live session. The preview reads the saved connection and its Keychain
 password. Drop files onto a connected live session to send them to the Mac.
-This first pass covers viewing and incoming file drops. Remote keyboard and
-pointer control are still pending. The regular desktop entry point uses GPUI.
+Click the remote picture to send keyboard input to the Mac. The preview also
+forwards pointer movement, clicks, drags and scrolling within the picture.
+The regular desktop entry point uses GPUI.
