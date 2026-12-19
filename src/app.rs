@@ -2,7 +2,7 @@
 //! Rendering lives in `view.rs`.
 
 use crate::geometry;
-use crate::hp;
+use crate::hp::{self, filecopy::mac_candidates};
 use crate::model::{self, Connection, Proto, Scaling, Store};
 use crate::rdp;
 use crate::rfb::{self, Event, Input};
@@ -2385,22 +2385,6 @@ const CLIPBOARD_POLL: Duration = Duration::from_millis(750);
 
 /// Clipboard texts that differ only in line endings or trailing space are the same
 /// (otherwise a round trip through the Mac would bounce back and forth).
-/// Where on the Mac to look for what the user named: a full path as it is, `~/…` in
-/// the signed-in account's home, and a bare file name in the places files usually are.
-fn mac_candidates(entry: &str, user: &str) -> Vec<String> {
-    let entry = entry.trim();
-    let home = if user.is_empty() { "/Users/Shared".to_string() } else { format!("/Users/{user}") };
-    if entry.starts_with('/') {
-        return vec![entry.to_string()];
-    }
-    if entry == "~" {
-        return vec![home];
-    }
-    if let Some(rest) = entry.strip_prefix("~/") {
-        return vec![format!("{home}/{rest}")];
-    }
-    ["Desktop", "Documents", "Downloads", ""].iter().map(|d| if d.is_empty() { format!("{home}/{entry}") } else { format!("{home}/{d}/{entry}") }).collect()
-}
 
 fn same_clip(a: &str, b: &str) -> bool {
     let n = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();

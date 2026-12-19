@@ -8,11 +8,11 @@ license = "MIT"
 default-run = "see_my_mac"
 
 [dependencies]
-gpui = "0.3.0"
+gpui = { version = "0.3.0", optional = true }
 # The platform backends (macOS, Windows, Linux), split out of gpui in 0.3. gpui_platform
 # turns the macOS and Linux backends' defaults off: without font-kit macOS draws no text,
 # and without wayland and x11 Linux has no display server.
-gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 anyhow = "1.0"
 log = "0.4"
@@ -141,6 +141,7 @@ gpui = { version = "0.3.0", features = ["test-support"] }
 [[bin]]
 name = "ui_driver"
 path = "src/bin/ui_driver.rs"
+required-features = ["gpui-ui"]
 
 # Optional Wayland dependencies for full functionality (uncomment to enable)
 # [dependencies.wayland-client]
@@ -153,6 +154,8 @@ path = "src/bin/ui_driver.rs"
 embed-resource = "3"
 
 [features]
+default = ["gpui-ui"]
+gpui-ui = ["dep:gpui", "dep:gpui_platform"]
 rune-ui = ["dep:rune"]
 
 [target.'cfg(target_os = "macos")'.dependencies.rune]
@@ -164,3 +167,8 @@ optional = true
 name = "see_my_mac_rune"
 path = "src/bin/see_my_mac_rune.rs"
 required-features = ["rune-ui"]
+
+[[bin]]
+name = "see_my_mac"
+path = "src/main.rs"
+required-features = ["gpui-ui"]

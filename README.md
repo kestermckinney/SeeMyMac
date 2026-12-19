@@ -314,17 +314,23 @@ The VNC client currently targets macOS Screen Sharing. Planned work to make it a
 SeeMyMac's original code is licensed under the MIT License (see [LICENSE](LICENSE)). Third-party components are subject to their own licenses, including the Fraunhofer FDK AAC license for the audio decoder.
 
 
-### macOS Rune preview
+### macOS Rune client
 
-Run the preview with the built-in moving test pattern:
+Build and run the Rune client without GPUI:
 
 ```sh
-cargo run --features rune-ui --bin see_my_mac_rune
+cargo run --no-default-features --features rune-ui --bin see_my_mac_rune
 ```
 
-Set `SEEMYMAC_RUNE_CONNECTION` to an existing Apple HP connection ID to
-view a live session. The preview reads the saved connection and its Keychain
-password. Drop files onto a connected live session to send them to the Mac.
-Click the remote picture to send keyboard input to the Mac. The preview also
-forwards pointer movement, clicks, drags and scrolling within the picture.
-The regular desktop entry point uses GPUI.
+Choose a saved Apple HP, VNC, or RDP connection with a Keychain password, or
+open the demo. Set `SEEMYMAC_RUNE_CONNECTION` to a saved connection ID to open
+it on launch. Click the remote picture to give it keyboard focus.
+
+- To send files or folders to a Mac, drop them onto the live Apple HP picture.
+- To bring files or folders back, copy them in Finder on the remote Mac.
+  Click **Download copied items** in SeeMyMac, then drag the downloaded items
+  from the toolbar into local Finder. The download folder retains a copy.
+
+The regular desktop launcher still uses GPUI. The Rune client uses existing
+connection records and does not yet provide the full connection editor or
+desktop settings panels.

@@ -718,6 +718,23 @@ fn fetch_one(path: &str, dest: &Path, transfers: &Transfers, send: &mut Sink, re
     }
 }
 
+/// Where on the Mac to look for what the user named: a full path as it is, `~/…` in
+/// the signed-in account's home, and a bare file name in the places files usually are.
+pub fn mac_candidates(entry: &str, user: &str) -> Vec<String> {
+    let entry = entry.trim();
+    let home = if user.is_empty() { "/Users/Shared".to_string() } else { format!("/Users/{user}") };
+    if entry.starts_with('/') {
+        return vec![entry.to_string()];
+    }
+    if entry == "~" {
+        return vec![home];
+    }
+    if let Some(rest) = entry.strip_prefix("~/") {
+        return vec![format!("{home}/{rest}")];
+    }
+    ["Desktop", "Documents", "Downloads", ""].iter().map(|d| if d.is_empty() { format!("{home}/{entry}") } else { format!("{home}/{d}/{entry}") }).collect()
+}
+
 /// Fetch one file or folder from the Mac into the folder `dest` on this PC,
 /// trying each of `candidates` (paths on the Mac) until the Mac finds one.
 pub fn get_path(candidates: &[String], dest: &Path, transfers: &Transfers, send: &mut Sink, report: &dyn Fn(Progress), cancelled: &dyn Fn() -> bool) {

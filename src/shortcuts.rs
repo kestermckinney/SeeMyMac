@@ -5,6 +5,7 @@
 //! "Go to session" and "Scroll a zoomed-in picture" stand for a group of keys (the digits
 //! 1–9, the four arrows), so their binding is the modifiers alone, such as `ctrl-alt`.
 
+#[cfg(feature = "gpui-ui")]
 use gpui::Keystroke;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -33,6 +34,7 @@ pub enum Group {
 }
 
 impl Group {
+    #[cfg(feature = "gpui-ui")]
     fn keys(self) -> &'static [&'static str] {
         match self {
             Group::Digits => &["1", "2", "3", "4", "5", "6", "7", "8", "9"],
@@ -151,11 +153,13 @@ impl Binding {
     }
 
     /// From a key press, keeping only the modifiers this file knows about.
+    #[cfg(feature = "gpui-ui")]
     pub fn from_keystroke(k: &Keystroke) -> Binding {
         let m = k.modifiers;
         Binding { ctrl: m.control, alt: m.alt, shift: m.shift, cmd: m.platform, key: k.key.clone() }
     }
 
+    #[cfg(feature = "gpui-ui")]
     fn same_modifiers(&self, k: &Keystroke) -> bool {
         let m = k.modifiers;
         (m.control, m.alt, m.shift, m.platform) == (self.ctrl, self.alt, self.shift, self.cmd)
@@ -163,6 +167,7 @@ impl Binding {
 
     /// Whether this binding, for `action`, is the key pressed. For a group, also which key of
     /// the group (its index: 0 for "1" or "left").
+    #[cfg(feature = "gpui-ui")]
     pub fn matches(&self, action: Action, k: &Keystroke) -> Option<usize> {
         if !self.same_modifiers(k) {
             return None;
@@ -174,6 +179,7 @@ impl Binding {
     }
 
     /// The keys this binding takes for `action`, to find clashes with other bindings.
+    #[cfg(feature = "gpui-ui")]
     fn keys(&self, action: Action) -> Vec<&str> {
         match action.group() {
             Some(g) => g.keys().to_vec(),
@@ -277,11 +283,13 @@ impl Shortcuts {
     }
 
     /// The shortcut a key press triggers, with the index of the key within a group.
+    #[cfg(feature = "gpui-ui")]
     pub fn find(&self, k: &Keystroke) -> Option<(Action, usize)> {
         Action::ALL.iter().find_map(|&a| self.get(a).and_then(|b| b.matches(a, k)).map(|i| (a, i)))
     }
 
     /// Make the key press `k` the binding for `action`.
+    #[cfg(feature = "gpui-ui")]
     pub fn record(&mut self, action: Action, k: &Keystroke) -> Result<(), Refused> {
         let mut b = Binding::from_keystroke(k);
         if !(b.ctrl || b.alt || b.cmd) {
@@ -327,7 +335,7 @@ impl Shortcuts {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpui-ui"))]
 mod tests {
     use super::*;
 
