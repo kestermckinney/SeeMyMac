@@ -151,3 +151,16 @@ path = "src/bin/ui_driver.rs"
 
 [build-dependencies]
 embed-resource = "3"
+
+[features]
+rune-ui = ["dep:rune"]
+
+[target.'cfg(target_os = "macos")'.dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "a1fcfba7c6ba27e0c1a80031b95933a3f01cef46"
+optional = true
+
+[[bin]]
+name = "see_my_mac_rune"
+path = "src/bin/see_my_mac_rune.rs"
+required-features = ["rune-ui"]

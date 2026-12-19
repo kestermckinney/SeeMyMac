@@ -313,3 +313,17 @@ The VNC client currently targets macOS Screen Sharing. Planned work to make it a
 
 SeeMyMac's original code is licensed under the MIT License (see [LICENSE](LICENSE)). Third-party components are subject to their own licenses, including the Fraunhofer FDK AAC license for the audio decoder.
 
+
+### macOS Rune preview
+
+Run the preview with the built-in moving test pattern:
+
+```sh
+cargo run --features rune-ui --bin see_my_mac_rune
+```
+
+Set `SEEMYMAC_RUNE_CONNECTION` to an existing Apple HP connection ID to
+view a live session. The preview reads the saved connection and its Keychain
+password. Drop files onto a connected live session to send them to the Mac.
+This first pass covers viewing and incoming file drops. Remote keyboard and
+pointer control are still pending. The regular desktop entry point uses GPUI.
