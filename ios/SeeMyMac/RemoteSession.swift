@@ -40,6 +40,7 @@ final class RemoteSession {
     }
 
     func disconnect() {
+        releaseKeys()
         link?.invalidate()
         link = nil
         if let raw { smm_session_free(raw) }
@@ -63,30 +64,19 @@ final class RemoteSession {
         pointer(p, buttons: buttons)
     }
 
+    /// A click, with any latched modifiers held for it (Command-click, say).
     func click(_ button: UInt8, at p: CGPoint) {
-        press(button, at: p)
-        release(button, at: p)
+        withLatched {
+            press(button, at: p)
+            release(button, at: p)
+        }
     }
 
     /// One wheel notch: `up` scrolls the content up (wheel away from the user).
     func scroll(up: Bool, at p: CGPoint) {
-        click(up ? Button.wheelUp : Button.wheelDown, at: p)
-    }
-
-    func type(_ text: String) {
-        for ch in text {
-            let sym = smm_keysym(String(ch))
-            if sym != 0 { key(sym) }
-        }
-    }
-
-    func key(named name: String) {
-        let sym = smm_keysym(name)
-        if sym != 0 { key(sym) }
-    }
-
-    func setRemoteClipboard(_ text: String) {
-        smm_session_set_clipboard(raw, text)
+        let b = up ? Button.wheelUp : Button.wheelDown
+        press(b, at: p)
+        release(b, at: p)
     }
 
     enum Button {
@@ -97,9 +87,75 @@ final class RemoteSession {
         static let wheelDown: UInt8 = 16
     }
 
-    private func key(_ sym: UInt32) {
+    // MARK: Keys
+
+    /// The Mac's modifier keys as X11 keysyms (the left-hand ones, as the desktop app sends).
+    enum Modifier: UInt32, CaseIterable {
+        case shift = 0xffe1, control = 0xffe3, option = 0xffe9, command = 0xffeb
+    }
+
+    /// Modifiers from the modifier bar, held for the next key or click and then let go.
+    @ObservationIgnored private(set) var latched: [Modifier] = []
+    /// Called when `latched` changes, for the modifier bar to redraw.
+    @ObservationIgnored var latchChanged: (() -> Void)?
+    /// Keys and modifiers down on the Mac, so a disconnect or lost focus can let them go.
+    @ObservationIgnored private var down: Set<UInt32> = []
+
+    func toggleLatch(_ m: Modifier) {
+        if let i = latched.firstIndex(of: m) { latched.remove(at: i) } else { latched.append(m) }
+        latchChanged?()
+    }
+
+    /// Type text as key presses.
+    func type(_ text: String) {
+        for ch in text {
+            tap(smm_keysym(String(ch)))
+        }
+    }
+
+    /// Press and release a named key ("escape", "left", "f5"…; see smm_keysym).
+    func key(named name: String) {
+        tap(smm_keysym(name))
+    }
+
+    /// Press and release a keysym, with any latched modifiers.
+    func tap(_ sym: UInt32) {
+        guard sym != 0 else { return }
+        withLatched {
+            keyDown(sym)
+            keyUp(sym)
+        }
+    }
+
+    func keyDown(_ sym: UInt32) {
+        down.insert(sym)
         smm_session_key(raw, sym, true)
+    }
+
+    func keyUp(_ sym: UInt32) {
+        down.remove(sym)
         smm_session_key(raw, sym, false)
+    }
+
+    /// Let go of every key still down on the Mac.
+    func releaseKeys() {
+        for sym in down { smm_session_key(raw, sym, false) }
+        down.removeAll()
+    }
+
+    private func withLatched(_ body: () -> Void) {
+        let mods = latched.map(\.rawValue).filter { !down.contains($0) }
+        for m in mods { smm_session_key(raw, m, true) }
+        body()
+        for m in mods.reversed() { smm_session_key(raw, m, false) }
+        if !latched.isEmpty {
+            latched.removeAll()
+            latchChanged?()
+        }
+    }
+
+    func setRemoteClipboard(_ text: String) {
+        smm_session_set_clipboard(raw, text)
     }
 
     private func pointer(_ p: CGPoint, buttons: UInt8) {

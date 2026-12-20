@@ -35,11 +35,16 @@ Test the C interface with `cargo test -p seemymac_ffi`.
 - Show the screen with pinch to zoom
 - Touch input: tap to click, two-finger tap to right-click, touch and hold then drag to drag,
   two-finger drag to scroll
-- On-screen keyboard typing
+- On-screen keyboard typing, with a bar above it holding ⌃ ⌥ ⇧ ⌘ (tap to hold one for the
+  next key or click, Command-click included), Esc, Tab, the arrows, forward delete,
+  Home/End, Page Up/Down and F1–F12
+- Hardware keyboards: keys are sent with their modifiers whenever the screen is showing
+  (Command → Command, Option → Option). The app claims no editing shortcuts, so Command-C,
+  Command-Z and the like should reach the Mac; iOS keeps Command-Tab and Command-Space.
+  Not yet checked with a real keyboard: XCUITest's simulated keys carry no modifiers.
 
 ## Next
 
-- Hardware keyboard (`pressesBegan`) with modifiers, plus a modifier/special-key bar
 - Metal rendering with dirty rectangles in place of whole-frame CGImage copies
 - Clipboard sync, Bonjour discovery (`discover.rs`), trackpad-style pointer mode
 - Apple High Performance (hp/) with VideoToolbox decode, then RDP

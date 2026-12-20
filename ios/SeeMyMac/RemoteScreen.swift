@@ -8,6 +8,9 @@ import UIKit
 /// - touch and hold, then drag: drag with the left button down
 /// - two-finger drag: scroll wheel
 /// - one-finger drag: move around the zoomed picture; pinch: zoom
+///
+/// A hardware keyboard types on the Mac whenever the screen is showing. The keyboard
+/// button brings up the on-screen keyboard with the modifier bar above it.
 struct RemoteScreen: UIViewRepresentable {
     let session: RemoteSession
     @Binding var keyboardShown: Bool
@@ -26,6 +29,7 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
     private let session: RemoteSession
     /// Sized in remote pixels, so a point in it is a remote pixel.
     private let screen = UIView()
+    private let hardware: HardwareKeys
     private let keys: KeyInputView
     private var imageSize = CGSize.zero
     private var scrollCarry: CGFloat = 0
@@ -34,7 +38,8 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
 
     init(session: RemoteSession) {
         self.session = session
-        keys = KeyInputView(session: session)
+        hardware = HardwareKeys(session: session)
+        keys = KeyInputView(session: session, hardware: hardware)
         super.init(frame: .zero)
         backgroundColor = .black
         delegate = self
@@ -77,7 +82,45 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
 
     func setKeyboard(_ shown: Bool) {
         if shown, !keys.isFirstResponder { keys.becomeFirstResponder() }
-        if !shown, keys.isFirstResponder { keys.resignFirstResponder() }
+        if !shown, keys.isFirstResponder {
+            _ = keys.resignFirstResponder()
+            becomeFirstResponder()
+        }
+    }
+
+    // MARK: Hardware keyboard
+
+    // First responder while the on-screen keyboard is down, so a hardware keyboard still
+    // types on the Mac. It is no text input, so it brings up no keyboard of its own.
+    override var canBecomeFirstResponder: Bool { true }
+
+    // Claim no editing actions, so UIKit doesn't turn Command-Z, Command-C and the like
+    // into undo or copy here: the presses go to the Mac instead.
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { becomeFirstResponder() }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        hardware.releaseAll()
+        return super.resignFirstResponder()
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = hardware.began(presses)
+        if !rest.isEmpty { super.pressesBegan(rest, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = hardware.ended(presses)
+        if !rest.isEmpty { super.pressesEnded(rest, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        hardware.releaseAll()
+        super.pressesCancelled(presses, with: event)
     }
 
     override func layoutSubviews() {
@@ -150,27 +193,4 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
         while scrollCarry >= notch { session.scroll(up: true, at: p); scrollCarry -= notch }
         while scrollCarry <= -notch { session.scroll(up: false, at: p); scrollCarry += notch }
     }
-}
-
-/// An invisible view that brings up the keyboard and types what it gets.
-final class KeyInputView: UIView, UIKeyInput {
-    private let session: RemoteSession
-    init(session: RemoteSession) {
-        self.session = session
-        super.init(frame: .zero)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override var canBecomeFirstResponder: Bool { true }
-    var hasText: Bool { true }
-    func insertText(_ text: String) { session.type(text) }
-    func deleteBackward() { session.key(named: "backspace") }
-
-    var autocorrectionType: UITextAutocorrectionType = .no
-    var autocapitalizationType: UITextAutocapitalizationType = .none
-    var spellCheckingType: UITextSpellCheckingType = .no
-    var smartQuotesType: UITextSmartQuotesType = .no
-    var smartDashesType: UITextSmartDashesType = .no
-    var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
-    var keyboardType: UIKeyboardType = .asciiCapable
 }

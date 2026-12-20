@@ -13,7 +13,8 @@ struct SessionView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             RemoteScreen(session: session, keyboardShown: $keyboardShown)
-                .ignoresSafeArea(edges: [.horizontal, .bottom])
+                // Not the keyboard's area: the picture moves up above the on-screen keyboard.
+                .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
             status
         }
         .navigationTitle(connection.title)
