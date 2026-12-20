@@ -8,7 +8,10 @@ use crate::shortcuts::Action;
 use crate::view::*;
 use gpui::prelude::*;
 use gpui::*;
+use std::cell::Cell;
 use std::rc::Rc;
+
+struct IslandOpacityDrag;
 
 fn small_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, color: u32) -> Stateful<Div> {
     div()
@@ -159,6 +162,85 @@ impl App {
 
     // ----- settings -----------------------------------------------------------
 
+    fn island_opacity_slider(&self, cx: &mut Context<Self>) -> AnyElement {
+        let value = self.settings.island_opacity;
+        let fraction = f32::from(value) / 100.0;
+        let inset = px(6.0);
+        let bounds = Rc::new(Cell::new(Bounds::default()));
+        let measure = bounds.clone();
+        let drag_bounds = bounds.clone();
+        let app = cx.entity().downgrade();
+        let value_at = move |x: Pixels, bounds: Bounds<Pixels>| {
+            let width = (bounds.size.width - inset * 2.0).max(px(1.0));
+            let fraction = f32::from(x - bounds.left() - inset) / f32::from(width);
+            (fraction.clamp(0.0, 1.0) * 100.0).round() as u8
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .id("s-island-opacity")
+                    .debug_selector(|| "s-island-opacity".into())
+                    .tab_index(0)
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(32.0))
+                    .cursor_pointer()
+                    .rounded(px(4.0))
+                    .focus_visible(|s| s.border_1().border_color(rgb(ACCENT_DARK)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.set_island_opacity(value_at(ev.position.x, bounds.get()), cx);
+                    }))
+                    .on_drag(IslandOpacityDrag, move |_, _, window, cx| {
+                        let value = value_at(window.mouse_position().x, drag_bounds.get());
+                        let _ = app.update(cx, |this, cx| this.set_island_opacity(value, cx));
+                        cx.new(|_| Empty)
+                    })
+                    .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<IslandOpacityDrag>, _, cx| {
+                        this.set_island_opacity(value_at(ev.event.position.x, ev.bounds), cx);
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        let value = this.settings.island_opacity;
+                        let next = match ev.keystroke.key.as_str() {
+                            "left" | "down" => value.saturating_sub(1),
+                            "right" | "up" => (value + 1).min(100),
+                            "home" => 0,
+                            "end" => 100,
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        this.set_island_opacity(next, cx);
+                    }))
+                    .child(canvas(move |bounds, _, _| measure.set(bounds), |_, _, _, _| ()).absolute().size_full())
+                    .child(
+                        div()
+                            .absolute()
+                            .left(inset)
+                            .right(inset)
+                            .top(px(14.0))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(rgb(BORDER))
+                            .child(div().w(relative(fraction)).h_full().rounded_full().bg(rgb(ACCENT)))
+                            .child(div().absolute().left(relative(fraction)).ml(-inset).top(px(-4.0)).size(px(12.0)).rounded_full().bg(rgb(ACCENT_DARK))),
+                    ),
+            )
+            .child(div().w(px(40.0)).flex_none().text_right().child(format!("{value}%")))
+            .into_any_element()
+    }
+
+    fn set_island_opacity(&mut self, value: u8, cx: &mut Context<Self>) {
+        if self.settings.island_opacity != value {
+            self.settings.island_opacity = value;
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
     fn settings_cycle<T: Copy + PartialEq + 'static>(
         &self,
         id: &'static str,
@@ -223,9 +305,10 @@ impl App {
                     .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(format!("Sessions start on the Mac's own screen. Keep that screen to view existing windows. Use virtual display{} switches to a separate display, which may start with an empty desktop.", Some(st.shortcuts.label(Action::VirtualDisplay)).filter(|l| !l.is_empty()).map(|l| format!(" ({l})")).unwrap_or_default())))
                     .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Files"))
                     .child(form_row("Save files from the Mac in", self.text_field("s-download", Field::Download, &st.download_dir, "~/Downloads", false, cx).into_any_element()))
+                    .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Toolbar"))
+                    .child(form_row("Island opacity", self.island_opacity_slider(cx)))
                     .when(cfg!(target_os = "macos"), |d| {
-                        d.child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Menus"))
-                            .child(self.settings_check("s-toolbar", "Show the toolbar in the window", st.show_toolbar, |s, v| s.show_toolbar = v, cx))
+                        d.child(self.settings_check("s-toolbar", "Show the toolbar in the window", st.show_toolbar, |s, v| s.show_toolbar = v, cx))
                             .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Every command is also in the macOS menu bar. Turn the toolbar off to use only the menu bar; in full screen, move the pointer to the top of the screen to show it."))
                     })
                     .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Updates"))

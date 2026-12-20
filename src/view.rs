@@ -563,6 +563,7 @@ impl App {
         let monitors = self.active_session().map_or(1, |s| s.monitors);
         let width = self.pull_width.clone();
         let sliding = self.pull_drag.is_some_and(|d| d.2);
+        let opacity = f32::from(self.settings.island_opacity) / 100.0;
         div().absolute().top_0().left_0().right_0().flex().justify_center().child(
             div()
                 .id("pulltab")
@@ -575,14 +576,14 @@ impl App {
                 .items_center()
                 .gap(px(8.0))
                 .rounded_b(px(6.0))
-                .bg(rgb(BG_CHROME))
+                .bg(rgb(BG_CHROME).alpha(opacity))
                 .border_1()
                 .border_t_0()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(BORDER).alpha(opacity))
                 .text_size(px(12.0))
                 .cursor(if sliding { CursorStyle::ClosedHand } else { CursorStyle::PointingHand })
                 .occlude()
-                .hover(|s| s.bg(rgb(SELECTED)))
+                .hover(|s| s.bg(rgb(SELECTED).alpha(opacity)))
                 // A click pins the toolbar; pressing and sliding moves the tab sideways so the
                 // remote screen under it can be used. Both finish in `pull_drag_overlay`.
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {

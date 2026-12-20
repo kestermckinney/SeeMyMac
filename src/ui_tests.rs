@@ -1275,6 +1275,44 @@ fn cmd_space_combo_reaches_the_mac_as_command_space(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn island_opacity_slider_persists_without_changing_the_remote_area(cx: &mut TestAppContext) {
+    use gpui::{point, px, Modifiers, MouseButton};
+
+    let dir = std::env::temp_dir().join(format!("smm-island-opacity-{}", std::process::id()));
+    let path = dir.join("settings.json");
+    let settings = crate::settings::Settings::load(Some(path.clone()));
+    let (view, cx) = cx.add_window_view(|window, cx| App::with_settings(store_with(None), settings, None, window, cx));
+    draw(cx);
+    let pinned = view.read_with(cx, |a, _| a.area.get());
+    cx.simulate_keystrokes("ctrl-,");
+    draw(cx);
+    let slider = cx.debug_bounds("s-island-opacity").expect("island opacity slider");
+    let y = slider.center().y;
+    let left = point(slider.left() + px(6.0), y);
+    let right = point(slider.right() - px(6.0), y);
+    cx.simulate_mouse_down(right, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(slider.center(), MouseButton::Left, Modifiers::default());
+    assert_eq!(view.read_with(cx, |a, _| a.settings.island_opacity), 50);
+    cx.simulate_mouse_move(left, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(left, MouseButton::Left, Modifiers::default());
+    assert_eq!(crate::settings::Settings::load(Some(path)).island_opacity, 0);
+
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert_eq!(view.read_with(cx, |a, _| a.area.get()), pinned);
+    view.update(cx, |a, _| a.st.pinned = false);
+    draw(cx);
+    let unpinned = view.read_with(cx, |a, _| a.area.get());
+    assert_eq!(pinned.top() - unpinned.top(), px(crate::view::TOOLBAR_H));
+    assert_eq!(pinned.bottom(), unpinned.bottom());
+    let island = cx.debug_bounds("pulltab").expect("the island is present at zero opacity");
+    cx.simulate_click(island.center(), Modifiers::default());
+    draw(cx);
+    assert!(view.read_with(cx, |a, _| a.st.pinned));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
 fn turning_the_toolbar_off_gives_its_room_to_the_remote_screen(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(None), None, window, cx));
     draw(cx);

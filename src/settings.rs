@@ -86,6 +86,9 @@ pub struct Settings {
     /// Show the toolbar (or its pull tab) inside the window. Only macOS may turn it off:
     /// every command is also in the macOS menu bar there.
     pub show_toolbar: bool,
+    /// Background opacity of the toolbar's island, in percent.
+    #[serde(alias = "pinned_toolbar_opacity")]
+    pub island_opacity: u8,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -108,6 +111,7 @@ impl Default for Settings {
             last_update_check: 0,
             download_dir: "~/Downloads".into(),
             show_toolbar: true,
+            island_opacity: 100,
             path: None,
         }
     }
@@ -134,6 +138,7 @@ impl Settings {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
             .unwrap_or_default();
+        s.island_opacity = s.island_opacity.min(100);
         s.path = path;
         s
     }
@@ -211,9 +216,11 @@ mod tests {
         assert_eq!(s, Settings::default().tap_path(&path));
         s.max_reconnects = 10;
         s.command_key = CommandKey::CtrlIsCommand;
+        s.island_opacity = 37;
         s.save().unwrap();
         let back = Settings::load(Some(path.clone()));
         assert_eq!((back.max_reconnects, back.command_key), (10, CommandKey::CtrlIsCommand));
+        assert_eq!(back.island_opacity, 37);
         // Files from versions that used the Python bridge still load.
         std::fs::write(&path, r#"{"max_reconnects": 4, "bridge_script": "/opt/bridge.py", "bridge_python": ""}"#).unwrap();
         assert_eq!(Settings::load(Some(path.clone())).max_reconnects, 4);
@@ -222,6 +229,7 @@ mod tests {
         let old = Settings::load(Some(path.clone()));
         assert_eq!(old.max_reconnects, 3);
         assert_eq!(old.default_proto, Proto::Apple);
+        assert_eq!(old.island_opacity, 100);
         // Corrupt file: defaults, not a crash.
         std::fs::write(&path, "{nope").unwrap();
         assert_eq!(Settings::load(Some(path)).max_reconnects, 5);
