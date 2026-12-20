@@ -80,7 +80,15 @@ pub struct Framebuffer {
     /// Signalled after each complete update, so the UI draws it at once instead
     /// of on its next periodic check.
     pub wake: Option<async_channel::Sender<()>>,
+    /// Areas changed since the UI last took them with [`Framebuffer::take_dirty`], for a UI
+    /// that uploads only those (the iPhone app sets it to `Some`). `None`: not kept. Only the
+    /// VNC decoder records them; a UI must treat a new `version` with nothing recorded as a
+    /// change to the whole picture.
+    pub dirty: Option<Vec<Screen>>,
 }
+
+/// Past this many changed areas, [`Framebuffer::dirty`] keeps one rectangle around them all.
+const MAX_DIRTY: usize = 64;
 
 /// One of the remote computer's displays (Apple High Performance).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +112,31 @@ impl Framebuffer {
             px[3] = 255;
         }
         self.version += 1;
+        if let Some(d) = &mut self.dirty {
+            d.clear();
+            d.push(Screen { x: 0, y: 0, w, h });
+        }
+    }
+
+    /// Record a changed area, when changes are kept.
+    fn mark(&mut self, r: Screen) {
+        let Some(d) = &mut self.dirty else { return };
+        if d.len() < MAX_DIRTY {
+            d.push(r);
+            return;
+        }
+        let union = |a: Screen, b: Screen| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Screen { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+        };
+        let all = d.drain(..).fold(r, union);
+        d.push(all);
+    }
+
+    /// The areas changed since the last call (empty when none were recorded or changes
+    /// are not kept).
+    pub fn take_dirty(&mut self) -> Vec<Screen> {
+        self.dirty.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Tell the UI a complete update is ready.
@@ -149,6 +182,7 @@ impl Framebuffer {
             }
         }
         self.version += 1;
+        self.mark(Screen { x, y, w, h });
         Ok(())
     }
 
@@ -1377,6 +1411,37 @@ mod tests {
         assert!(f.put_raw(3, 3, 2, 2, &[0; 16]).is_err());
         assert!(f.copy_rect(0, 0, 3, 3, 2, 2).is_err());
         assert!(f.put_raw(0, 0, 4, 4, &vec![0; 64]).is_ok());
+    }
+
+    #[test]
+    fn changed_areas_are_kept_only_when_asked_for() {
+        let r = |x, y, w, h| Screen { x, y, w, h };
+        let mut f = Framebuffer::default();
+        f.resize(100, 100);
+        f.put_raw(1, 1, 2, 2, &[0; 16]).unwrap();
+        assert!(f.take_dirty().is_empty());
+
+        f.dirty = Some(Vec::new());
+        f.resize(100, 50);
+        f.put_raw(1, 2, 3, 4, &[0; 48]).unwrap();
+        f.copy_rect(0, 0, 10, 20, 2, 2).unwrap();
+        assert_eq!(f.take_dirty(), [r(0, 0, 100, 50), r(1, 2, 3, 4), r(10, 20, 2, 2)]);
+        assert!(f.take_dirty().is_empty());
+
+        // A failed write records nothing.
+        assert!(f.put_raw(99, 0, 2, 1, &[0; 8]).is_err());
+        assert!(f.take_dirty().is_empty());
+
+        // Too many areas fold into one around them all.
+        for i in 0..MAX_DIRTY as u32 {
+            f.put_raw(i, i / 2, 1, 1, &[0; 4]).unwrap();
+        }
+        assert_eq!(f.take_dirty().len(), MAX_DIRTY);
+        for i in 0..=MAX_DIRTY as u32 {
+            f.put_raw(i, 5, 1, 1, &[0; 4]).unwrap();
+        }
+        f.put_raw(90, 40, 3, 2, &[0; 24]).unwrap();
+        assert_eq!(f.take_dirty(), [r(0, 5, MAX_DIRTY as u32 + 1, 1), r(90, 40, 3, 2)]);
     }
 
     #[test]

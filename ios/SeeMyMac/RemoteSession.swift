@@ -4,7 +4,7 @@ import QuartzCore
 import SeeMyMacCore
 
 /// One VNC connection, driven from the display link: each tick drains the core's
-/// events and, when the picture changed, copies it into `image`.
+/// events and hands the picture's changed areas to the screen's renderer.
 @MainActor @Observable
 final class RemoteSession {
     enum Phase: Equatable {
@@ -14,25 +14,26 @@ final class RemoteSession {
     }
 
     private(set) var phase: Phase = .connecting("Starting…")
-    private(set) var image: CGImage?
+    /// The Mac's screen size in pixels; zero before the first picture.
+    private(set) var size = CGSize.zero
+    /// The view drawing the picture; it is fed on each tick.
+    @ObservationIgnored weak var renderer: ScreenRenderer?
     /// The Mac's clipboard, as it last sent it.
     private(set) var remoteClipboard: String?
 
     @ObservationIgnored private var raw: OpaquePointer?
     @ObservationIgnored private var link: CADisplayLink?
-    @ObservationIgnored private var version: UInt64 = 0
     @ObservationIgnored private var buttons: UInt8 = 0
 
     isolated deinit {
         disconnect()
     }
 
-    var size: CGSize { image.map { CGSize(width: $0.width, height: $0.height) } ?? .zero }
-
     func connect(host: String, port: Int, username: String, password: String) {
         disconnect()
         phase = .connecting("Starting…")
-        version = 0
+        size = .zero
+        renderer?.reset()
         raw = smm_vnc_connect(host, UInt16(clamping: port), username, password)
         let link = CADisplayLink(target: DisplayLinkTarget { [weak self] in self?.tick() }, selector: #selector(DisplayLinkTarget.fire))
         link.add(to: .main, forMode: .common)
@@ -176,8 +177,11 @@ final class RemoteSession {
             smm_string_free(ev.text)
             switch ev.kind {
             case Int32(SMM_EVENT_STAGE): phase = .connecting(text ?? "")
-            case Int32(SMM_EVENT_CONNECTED): phase = .connected(name: text ?? "")
+            case Int32(SMM_EVENT_CONNECTED):
+                Log.screen.info("Connected: \(ev.width)x\(ev.height)")
+                phase = .connected(name: text ?? "")
             case Int32(SMM_EVENT_DISCONNECTED), Int32(SMM_EVENT_SESSION_ENDED):
+                Log.screen.info("Disconnected: \(text ?? "closed", privacy: .public)")
                 phase = .disconnected(reason: text, loginRejected: ev.login_rejected)
                 link?.invalidate()
                 link = nil
@@ -185,19 +189,10 @@ final class RemoteSession {
             default: break
             }
         }
-        let info = smm_session_frame_info(raw)
-        guard info.version != version, info.width > 0, info.height > 0 else { return }
-        let len = Int(info.width) * Int(info.height) * 4
-        var data = Data(count: len)
-        var copied = SmmFrameInfo()
-        let ok = data.withUnsafeMutableBytes { smm_session_copy_frame(raw, $0.baseAddress, len, &copied) }
-        guard ok, let provider = CGDataProvider(data: data as CFData) else { return }
-        version = copied.version
-        // BGRA in memory = 32-bit little-endian ARGB; the alpha is always opaque.
-        image = CGImage(width: Int(copied.width), height: Int(copied.height), bitsPerComponent: 8, bitsPerPixel: 32,
-                        bytesPerRow: Int(copied.width) * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                        bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
-                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        if let renderer {
+            let now = renderer.update(from: raw)
+            if now != size { size = now }
+        }
     }
 }
 

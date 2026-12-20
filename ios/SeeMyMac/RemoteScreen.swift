@@ -15,13 +15,49 @@ struct RemoteScreen: UIViewRepresentable {
     let session: RemoteSession
     @Binding var keyboardShown: Bool
 
-    func makeUIView(context: Context) -> ScreenScrollView {
-        ScreenScrollView(session: session)
+    func makeUIView(context: Context) -> RemoteScreenView {
+        RemoteScreenView(session: session)
     }
 
-    func updateUIView(_ view: ScreenScrollView, context: Context) {
-        view.show(session.image)
-        view.setKeyboard(keyboardShown)
+    func updateUIView(_ view: RemoteScreenView, context: Context) {
+        view.scroll.show(size: session.size)
+        view.scroll.setKeyboard(keyboardShown)
+    }
+}
+
+/// The Metal view drawing the picture, with the (transparent) scroll view over it that
+/// takes the touches and holds the zoom. The Metal view stays the size of the screen and
+/// draws whatever part of the picture the scroll view shows.
+final class RemoteScreenView: UIView {
+    let scroll: ScreenScrollView
+    private let renderer: ScreenRenderer?
+
+    init(session: RemoteSession) {
+        scroll = ScreenScrollView(session: session)
+        renderer = ScreenRenderer()
+        super.init(frame: .zero)
+        backgroundColor = .black
+        if let renderer {
+            addSubview(renderer.view)
+            session.renderer = renderer
+        } else {
+            NSLog("SeeMyMac: Metal is not available; the Mac's screen cannot be drawn")
+        }
+        addSubview(scroll)
+        scroll.viewportChanged = { [weak self] in self?.followScroll() }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        renderer?.view.frame = bounds
+        scroll.frame = bounds
+        followScroll()
+    }
+
+    private func followScroll() {
+        renderer?.pictureRect = scroll.pictureRect(in: self)
     }
 }
 
@@ -32,6 +68,8 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
     private let hardware: HardwareKeys
     private let keys: KeyInputView
     private var imageSize = CGSize.zero
+    /// Called whenever the picture moves or changes size in the view.
+    var viewportChanged: (() -> Void)?
     private var scrollCarry: CGFloat = 0
     /// Points of two-finger travel per wheel notch.
     private let notch: CGFloat = 12
@@ -41,15 +79,14 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
         hardware = HardwareKeys(session: session)
         keys = KeyInputView(session: session, hardware: hardware)
         super.init(frame: .zero)
-        backgroundColor = .black
+        // The picture is drawn by the Metal view behind.
+        backgroundColor = .clear
         delegate = self
         bouncesZoom = true
         showsVerticalScrollIndicator = false
         showsHorizontalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never
         panGestureRecognizer.maximumNumberOfTouches = 1
-        screen.layer.magnificationFilter = .trilinear
-        screen.layer.minificationFilter = .trilinear
         addSubview(screen)
         addSubview(keys)
 
@@ -68,15 +105,21 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ image: CGImage?) {
-        screen.layer.contents = image
-        let size = image.map { CGSize(width: $0.width, height: $0.height) } ?? .zero
+    /// Where the picture lies in `view`'s coordinates.
+    func pictureRect(in view: UIView) -> CGRect {
+        imageSize == .zero ? .zero : screen.convert(screen.bounds, to: view)
+    }
+
+    /// Size the zoomable area to a picture of `size` remote pixels.
+    func show(size: CGSize) {
         if size != imageSize {
             imageSize = size
             zoomScale = 1
             screen.frame = CGRect(origin: .zero, size: size)
             contentSize = size
             fitZoom()
+            viewportChanged?()
+            Log.screen.info("Picture \(Int(size.width))x\(Int(size.height)) in a \(Int(self.bounds.width))x\(Int(self.bounds.height)) view at zoom \(self.zoomScale)")
         }
     }
 
@@ -133,6 +176,7 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
             if wasFitted { zoomScale = fit }
         }
         center()
+        viewportChanged?()
     }
 
     private func fitScale() -> CGFloat {
@@ -156,7 +200,12 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { screen }
-    func scrollViewDidZoom(_ scrollView: UIScrollView) { center() }
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        center()
+        viewportChanged?()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) { viewportChanged?() }
 
     // The wheel gesture and pinch both use two fingers; let them run together.
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {

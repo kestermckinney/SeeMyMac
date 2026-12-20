@@ -19,7 +19,7 @@ ios/
 Requires Xcode, Rust 1.100+ and XcodeGen (`brew install xcodegen`).
 
 ```sh
-ios/generate.sh --debug     # or without --debug for an optimised core
+ios/generate.sh --debug     # quicker Rust rebuilds; without --debug: a release (LTO) core
 open ios/SeeMyMac.xcodeproj
 ```
 
@@ -32,7 +32,10 @@ Test the C interface with `cargo test -p seemymac_ffi`.
 
 - Saved Macs (UserDefaults), with passwords in the Keychain
 - Connect over VNC with Apple authentication, and ask for the password again when it is rejected
-- Show the screen with pinch to zoom
+- Show the screen with Metal and pinch to zoom. Each update copies only the areas the Mac
+  changed into one texture (rfb.rs records them when the iPhone app asks). The view is the
+  size of the phone's screen, with mipmaps so a large screen stays legible when shrunk. The
+  shader is compiled at launch, so building needs no Metal toolchain download.
 - Touch input: tap to click, two-finger tap to right-click, touch and hold then drag to drag,
   two-finger drag to scroll
 - On-screen keyboard typing, with a bar above it holding ⌃ ⌥ ⇧ ⌘ (tap to hold one for the
@@ -45,6 +48,5 @@ Test the C interface with `cargo test -p seemymac_ffi`.
 
 ## Next
 
-- Metal rendering with dirty rectangles in place of whole-frame CGImage copies
 - Clipboard sync, Bonjour discovery (`discover.rs`), trackpad-style pointer mode
 - Apple High Performance (hp/) with VideoToolbox decode, then RDP

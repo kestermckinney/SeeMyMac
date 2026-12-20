@@ -134,6 +134,15 @@ panic = "unwind"
 codegen-units = 16
 incremental = true
 
+[profile.ios-dev]
+# ios/build-core.sh --debug. As dev (debug info, quick incremental builds), but optimised:
+# see_my_mac is a workspace member, so the dev profile's "*" rule leaves it unoptimised,
+# and unoptimised it takes ten times as long to decode a screen update.
+inherits = "dev"
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
 [profile.release]
 opt-level = 3
 debug = false

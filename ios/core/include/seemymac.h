@@ -39,7 +39,11 @@ typedef struct {
     uint64_t version;  // bumped on every change; 0 before the first picture
 } SmmFrameInfo;
 
-void smm_init_logging(void);
+// One log line: level 1 error, 2 warn, 3 info, 4 debug, 5 trace; target is the Rust module.
+// Called from any thread; the strings are valid only during the call.
+typedef void (*SmmLogSink)(int32_t level, const char *target, const char *message);
+// Send log lines (info and up, debug too with `debug`) to `sink`. Only the first call counts.
+void smm_init_logging(SmmLogSink sink, bool debug);
 
 SmmSession *smm_vnc_connect(const char *host, uint16_t port, const char *username, const char *password);
 void smm_session_close(const SmmSession *session);
@@ -48,9 +52,25 @@ void smm_session_free(SmmSession *session);
 bool smm_session_poll_event(const SmmSession *session, SmmEvent *out_event);
 void smm_string_free(char *text);
 
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} SmmRect;
+
+// One changed area: `pixels` points at its top-left pixel in the session's BGRA buffer
+// (opaque), rows `bytes_per_row` apart. Valid only during the call.
+typedef void (*SmmRectSink)(void *ctx, SmmRect rect, const uint8_t *pixels, size_t bytes_per_row);
+
 SmmFrameInfo smm_session_frame_info(const SmmSession *session);
-// BGRA, rows packed at width * 4 bytes. False (nothing copied) unless dst_len == width * height * 4.
-bool smm_session_copy_frame(const SmmSession *session, uint8_t *dst, size_t dst_len, SmmFrameInfo *info);
+// Hands each area changed since the last call to `sink`, straight from the session's buffer
+// (locked until this returns). With `everything`, or when the picture moved on from
+// `since_version` without saying where, the whole picture is handed over. Nothing is when
+// the picture is not width x height: make room for the returned size and call again with
+// everything = true.
+SmmFrameInfo smm_session_upload(const SmmSession *session, uint32_t width, uint32_t height, uint64_t since_version,
+                                bool everything, SmmRectSink sink, void *ctx);
 
 // buttons: bit 0 left, 1 middle, 2 right, 3/4 scroll up/down, 5/6 scroll left/right.
 void smm_session_pointer(const SmmSession *session, uint16_t x, uint16_t y, uint8_t buttons);

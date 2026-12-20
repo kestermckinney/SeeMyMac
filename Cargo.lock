@@ -6702,7 +6702,7 @@ dependencies = [
 name = "seemymac_ffi"
 version = "0.6.1"
 dependencies = [
- "env_logger",
+ "log",
  "see_my_mac",
 ]
 

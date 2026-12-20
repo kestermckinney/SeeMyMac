@@ -14,4 +14,4 @@ crate-type = ["staticlib", "lib"]
 
 [dependencies]
 see_my_mac = { path = "../..", default-features = false }
-env_logger = "0.10"
+log = "0.4"

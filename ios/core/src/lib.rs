@@ -6,11 +6,11 @@
 //! [`smm_string_free`].
 //!
 //! The app drives a session by polling from its display link: [`smm_session_poll_event`]
-//! until it returns false, then [`smm_session_frame_info`] and, when the version has
-//! moved on, [`smm_session_copy_frame`].
+//! until it returns false, then [`smm_session_upload`], which hands over the areas of the
+//! picture that changed.
 
 use see_my_mac::rfb::{self, Event, Handle, Input};
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
 /// A running connection. Opaque to C.
@@ -64,10 +64,36 @@ fn session<'a>(s: *const SmmSession) -> Option<&'a SmmSession> {
     unsafe { s.as_ref() }
 }
 
-/// Send log output (RUST_LOG, default info) to stderr, which Xcode shows. Safe to call twice.
+/// Receives one log line: `level` 1 error … 5 trace; `target` is the Rust module.
+pub type SmmLogSink = Option<extern "C" fn(level: i32, target: *const c_char, message: *const c_char)>;
+
+struct SinkLogger(extern "C" fn(i32, *const c_char, *const c_char));
+
+impl log::Log for SinkLogger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::max_level() && (m.target().starts_with("see_my_mac") || m.target().starts_with("seemymac_ffi"))
+    }
+
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            let (target, message) = (out(r.target().to_string()), out(r.args().to_string()));
+            (self.0)(r.level() as i32, target, message);
+            smm_string_free(target);
+            smm_string_free(message);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Send SeeMyMac's log lines (info and up; debug too with `debug`) to `sink`, from any
+/// thread. Only the first call takes effect.
 #[no_mangle]
-pub extern "C" fn smm_init_logging() {
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("see_my_mac=info,seemymac_ffi=info")).try_init();
+pub extern "C" fn smm_init_logging(sink: SmmLogSink, debug: bool) {
+    let Some(sink) = sink else { return };
+    if log::set_boxed_logger(Box::new(SinkLogger(sink))).is_ok() {
+        log::set_max_level(if debug { log::LevelFilter::Debug } else { log::LevelFilter::Info });
+    }
 }
 
 /// Start a VNC (macOS Screen Sharing) connection on a background thread.
@@ -75,7 +101,10 @@ pub extern "C" fn smm_init_logging() {
 #[no_mangle]
 pub extern "C" fn smm_vnc_connect(host: *const c_char, port: u16, username: *const c_char, password: *const c_char) -> *mut SmmSession {
     let cfg = rfb::Config { host: text(host), port, username: text(username), password: text(password) };
-    Box::into_raw(Box::new(SmmSession { handle: rfb::connect(cfg) }))
+    let handle = rfb::connect(cfg);
+    // Keep the changed areas for smm_session_upload.
+    handle.fb.lock().unwrap().dirty = Some(Vec::new());
+    Box::into_raw(Box::new(SmmSession { handle }))
 }
 
 /// Close the connection and release the session.
@@ -139,25 +168,56 @@ pub extern "C" fn smm_session_frame_info(s: *const SmmSession) -> SmmFrameInfo {
     SmmFrameInfo { width: f.width, height: f.height, version: f.version }
 }
 
-/// Copy the picture (BGRA, premultiplied opaque, rows packed at width * 4 bytes) into
-/// `dst`. Returns false, copying nothing, when `dst_len` is not exactly width * height * 4,
-/// which happens if the desktop changed size since [`smm_session_frame_info`]; ask again.
-/// `info` (may be null) gets the size and version of what was copied.
+/// A rectangle of the picture, in pixels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmmRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Receives one changed area: `pixels` points at its top-left pixel in the session's BGRA
+/// buffer (opaque), whose rows are `bytes_per_row` apart. Valid only during the call.
+pub type SmmRectSink = Option<unsafe extern "C" fn(ctx: *mut c_void, rect: SmmRect, pixels: *const u8, bytes_per_row: usize)>;
+
+/// Hand each area of the picture that changed since the last call to `sink`, straight from
+/// the session's buffer, which stays locked until this returns. With `everything`, or when
+/// the picture moved on from `since_version` without saying where, the whole picture is
+/// handed over. Nothing is when the picture is not `width` x `height`: make room for the
+/// size this returns and call again with `everything`.
 #[no_mangle]
-pub extern "C" fn smm_session_copy_frame(s: *const SmmSession, dst: *mut u8, dst_len: usize, info: *mut SmmFrameInfo) -> bool {
-    let Some(s) = session(s) else { return false };
-    if dst.is_null() {
-        return false;
+pub extern "C" fn smm_session_upload(
+    s: *const SmmSession,
+    width: u32,
+    height: u32,
+    since_version: u64,
+    everything: bool,
+    sink: SmmRectSink,
+    ctx: *mut c_void,
+) -> SmmFrameInfo {
+    let (Some(s), Some(sink)) = (session(s), sink) else { return SmmFrameInfo::default() };
+    let mut f = s.handle.fb.lock().unwrap();
+    let info = SmmFrameInfo { width: f.width, height: f.height, version: f.version };
+    if f.width != width || f.height != height || f.bgra.len() != (width as usize) * (height as usize) * 4 {
+        return info;
     }
-    let f = s.handle.fb.lock().unwrap();
-    if f.bgra.is_empty() || f.bgra.len() != dst_len {
-        return false;
+    let dirty = f.take_dirty();
+    let whole = everything || (dirty.is_empty() && f.version != since_version);
+    let rects = if whole { vec![rfb::Screen { x: 0, y: 0, w: width, h: height }] } else { dirty };
+    let stride = width as usize * 4;
+    for r in rects {
+        // Clip, in case a rectangle predates a resize.
+        let (x, y) = (r.x.min(width), r.y.min(height));
+        let (w, h) = ((r.x + r.w).min(width) - x, (r.y + r.h).min(height) - y);
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let at = y as usize * stride + x as usize * 4;
+        unsafe { sink(ctx, SmmRect { x, y, width: w, height: h }, f.bgra.as_ptr().add(at), stride) };
     }
-    unsafe { ptr::copy_nonoverlapping(f.bgra.as_ptr(), dst, dst_len) };
-    if let Some(i) = unsafe { info.as_mut() } {
-        *i = SmmFrameInfo { width: f.width, height: f.height, version: f.version };
-    }
-    true
+    info
 }
 
 /// Move the pointer to (x, y) in remote pixels with `buttons` held
@@ -269,8 +329,51 @@ mod tests {
             }
         }
         assert_eq!(last, SMM_EVENT_DISCONNECTED);
-        let mut buf = [0u8; 4];
-        assert!(!smm_session_copy_frame(s, buf.as_mut_ptr(), buf.len(), ptr::null_mut()));
+        assert!(upload(s, 1, 1, 0, true).is_empty(), "no picture to hand over");
+        smm_session_free(s);
+    }
+
+    unsafe extern "C" fn collect(ctx: *mut c_void, rect: SmmRect, pixels: *const u8, stride: usize) {
+        let out = unsafe { &mut *(ctx as *mut Vec<(SmmRect, u8, usize)>) };
+        out.push((rect, unsafe { *pixels }, stride));
+    }
+
+    fn upload(s: *const SmmSession, w: u32, h: u32, since: u64, everything: bool) -> Vec<(SmmRect, u8, usize)> {
+        let mut got = Vec::new();
+        smm_session_upload(s, w, h, since, everything, Some(collect), &mut got as *mut _ as *mut c_void);
+        got
+    }
+
+    #[test]
+    fn upload_hands_over_changed_areas() {
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let (in_tx, _in_rx) = std::sync::mpsc::channel();
+        let fb = std::sync::Arc::new(std::sync::Mutex::new(rfb::Framebuffer::default()));
+        let closer: rfb::Closer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s = Box::into_raw(Box::new(SmmSession { handle: Handle::from_parts(ev_rx, fb.clone(), in_tx, closer) }));
+        let rect = |x, y, width, height| SmmRect { x, y, width, height };
+        {
+            let mut f = fb.lock().unwrap();
+            f.dirty = Some(Vec::new());
+            f.resize(8, 4);
+            // Mark pixel (2, 1) so the hand-over can be seen to start there.
+            f.bgra[(8 + 2) * 4] = 7;
+        }
+        // The wrong size hands over nothing and keeps the changes.
+        assert!(upload(s, 4, 4, 0, false).is_empty());
+        assert_eq!(smm_session_frame_info(s).width, 8);
+        let v = smm_session_frame_info(s).version;
+        assert_eq!(upload(s, 8, 4, 0, false), [(rect(0, 0, 8, 4), 0, 32)]);
+        assert!(upload(s, 8, 4, v, false).is_empty(), "nothing new");
+        {
+            let mut f = fb.lock().unwrap();
+            f.dirty.as_mut().unwrap().extend([rfb::Screen { x: 2, y: 1, w: 3, h: 2 }, rfb::Screen { x: 6, y: 3, w: 9, h: 9 }]);
+        }
+        assert_eq!(upload(s, 8, 4, v, false), [(rect(2, 1, 3, 2), 7, 32), (rect(6, 3, 2, 1), 0, 32)], "clipped to the picture");
+        // A new version with nothing recorded, or `everything`, is the whole picture.
+        fb.lock().unwrap().version += 1;
+        assert_eq!(upload(s, 8, 4, v, false), [(rect(0, 0, 8, 4), 0, 32)]);
+        assert_eq!(upload(s, 8, 4, v + 1, true), [(rect(0, 0, 8, 4), 0, 32)]);
         smm_session_free(s);
     }
 }

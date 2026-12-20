@@ -3,19 +3,18 @@
 # package it as ios/build/SeeMyMacCore.xcframework, which the Xcode project links.
 #
 #   ios/build-core.sh            release build
-#   ios/build-core.sh --debug    debug build (faster to compile)
+#   ios/build-core.sh --debug    optimised, with debug info, quicker to rebuild (ios-dev profile)
 set -eu
 cd "$(dirname "$0")/.."
 
 profile=release
-flag=--release
-if [ "${1:-}" = "--debug" ]; then profile=debug; flag=; fi
+if [ "${1:-}" = "--debug" ]; then profile=ios-dev; fi
 
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
 targets="aarch64-apple-ios aarch64-apple-ios-sim"
 rustup target add $targets >/dev/null
 for t in $targets; do
-    cargo build -p seemymac_ffi --lib $flag --target "$t"
+    cargo build -p seemymac_ffi --lib --profile "$profile" --target "$t"
 done
 
 out=ios/build/SeeMyMacCore.xcframework
