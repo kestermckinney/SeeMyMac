@@ -316,21 +316,33 @@ SeeMyMac's original code is licensed under the MIT License (see [LICENSE](LICENS
 
 ### macOS Rune client
 
-Build and run the Rune client without GPUI:
+On macOS, `cargo run` and the packaged app open the Rune client. To build the
+default launcher with only Rune enabled, run:
 
 ```sh
-cargo run --no-default-features --features rune-ui --bin see_my_mac_rune
+cargo run --no-default-features --features rune-ui
 ```
 
-Choose a saved Apple HP, VNC, or RDP connection with a Keychain password, or
-open the demo. Set `SEEMYMAC_RUNE_CONNECTION` to a saved connection ID to open
-it on launch. Click the remote picture to give it keyboard focus.
+The Rune client uses the same layout and colours as the GPUI client: a toolbar
+with the connections menu, the open session's tab and the full-screen button,
+and modal dialogs for connections, sign-in and settings. Open the menu to
+search saved connections, quick-connect to a host, create or edit a
+connection, or open the demo. Saved Keychain passwords are used when available.
+Otherwise, the client asks for one and can save it. Set
+`SEEMYMAC_RUNE_CONNECTION` to a saved connection ID to open it on launch. Click
+the remote picture to give it keyboard focus. While connected, the keyboard
+button sends key combinations such as Ctrl+Alt+Del. When clipboard sharing is
+enabled, **Send clipboard** sends local text to the remote session. Configure
+the download folder in **Settings**.
 
 - To send files or folders to a Mac, drop them onto the live Apple HP picture.
 - To bring files or folders back, copy them in Finder on the remote Mac.
-  Click **Download copied items** in SeeMyMac, then drag the downloaded items
-  from the toolbar into local Finder. The download folder retains a copy.
+  Click **Get** in the bar at the bottom of the screen, then drag the
+  downloaded items from **Drag to Finder** into local Finder. The download
+  folder retains a copy.
 
-The regular desktop launcher still uses GPUI. The Rune client uses existing
-connection records and does not yet provide the full connection editor or
-desktop settings panels.
+Windows and Linux continue to launch GPUI. On macOS, run
+`cargo run --no-default-features --features gpui-ui` for the GPUI client. Both
+clients share connection records and the download-folder setting. The GPUI
+client still provides advanced connection options, multiple sessions, and
+additional settings.

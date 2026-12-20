@@ -31,3 +31,9 @@ pub mod view;
 
 #[cfg(all(test, feature = "gpui-ui"))]
 mod ui_tests;
+
+#[cfg(feature = "gpui-ui")]
+pub mod gpui_launcher;
+
+#[cfg(all(target_os = "macos", feature = "rune-ui"))]
+pub mod rune_ui;

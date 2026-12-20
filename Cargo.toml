@@ -154,7 +154,7 @@ required-features = ["gpui-ui"]
 embed-resource = "3"
 
 [features]
-default = ["gpui-ui"]
+default = ["gpui-ui", "rune-ui"]
 gpui-ui = ["dep:gpui", "dep:gpui_platform"]
 rune-ui = ["dep:rune"]
 
@@ -171,4 +171,3 @@ required-features = ["rune-ui"]
 [[bin]]
 name = "see_my_mac"
 path = "src/main.rs"
-required-features = ["gpui-ui"]

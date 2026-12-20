@@ -423,3 +423,27 @@ mod tests {
         assert_eq!(s.label(Action::Settings), "Ctrl+,");
     }
 }
+
+/// Key combinations that are hard to type locally (the OS or window manager grabs them).
+pub struct KeyCombo {
+    pub label: &'static str,
+    pub mods: &'static [u32],
+    pub key: u32,
+}
+
+pub const KEY_COMBOS: &[KeyCombo] = &[
+    KeyCombo { label: "Ctrl+Alt+Del", mods: &[crate::rfb::KEYSYM_CONTROL, crate::rfb::KEYSYM_ALT], key: crate::rfb::KEYSYM_DELETE },
+    KeyCombo { label: "Ctrl+Shift+Esc", mods: &[crate::rfb::KEYSYM_CONTROL, crate::rfb::KEYSYM_SHIFT], key: 0xff1b },
+    KeyCombo { label: "Ctrl+Esc", mods: &[crate::rfb::KEYSYM_CONTROL], key: 0xff1b },
+    KeyCombo { label: "Alt+Tab", mods: &[crate::rfb::KEYSYM_ALT], key: 0xff09 },
+    KeyCombo { label: "Alt+F4", mods: &[crate::rfb::KEYSYM_ALT], key: 0xffc1 },
+    KeyCombo { label: "Alt+Esc", mods: &[crate::rfb::KEYSYM_ALT], key: 0xff1b },
+    KeyCombo { label: "Win / Super", mods: &[], key: crate::rfb::KEYSYM_SUPER },
+    // Super is the Mac's Command key; this Mac's own Spotlight takes Cmd+Space when typed here.
+    KeyCombo { label: "Cmd+Space (Spotlight)", mods: &[crate::rfb::KEYSYM_SUPER], key: 0x20 },
+    KeyCombo { label: "Win+D (show desktop)", mods: &[crate::rfb::KEYSYM_SUPER], key: 0x64 },
+    KeyCombo { label: "Win+E (explorer)", mods: &[crate::rfb::KEYSYM_SUPER], key: 0x65 },
+    KeyCombo { label: "Win+L (lock)", mods: &[crate::rfb::KEYSYM_SUPER], key: 0x6c },
+    KeyCombo { label: "Win+R (run)", mods: &[crate::rfb::KEYSYM_SUPER], key: 0x72 },
+    KeyCombo { label: "Print Screen", mods: &[], key: 0xff61 },
+];

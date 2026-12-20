@@ -72,7 +72,7 @@ for t in ${TARGETS}; do
     if [[ "${DO_BUILD}" == true ]]; then
         log "Building ${t}"
         rustup target add "${t}" >/dev/null
-        (cd "${ROOT}" && cargo build --release --locked --bin see_my_mac --target "${t}")
+        (cd "${ROOT}" && cargo build --release --locked --no-default-features --features rune-ui --bin see_my_mac --target "${t}")
     fi
     bin="${ROOT}/target/${t}/release/see_my_mac"
     [[ -x "${bin}" ]] || die "missing ${bin}"
