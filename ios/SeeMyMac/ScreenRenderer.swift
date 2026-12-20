@@ -11,6 +11,8 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     let view: MTKView
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    /// Converts a YUV picture to BGRA while drawing it into `texture`.
+    private let convertPipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
     private var texture: MTLTexture?
     private var version: UInt64 = 0
@@ -23,6 +25,8 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     /// This session's pictures come decoded on the GPU, so the CPU upload path is skipped
     /// (it would only mark a newer GPU picture as seen without drawing it).
     private var onGPU = false
+    /// Pictures drawn since `takeDraws`, for the stats overlay.
+    private var draws = 0
 
     /// Where the picture lies in the view, in points. Set by the scroll view as it zooms
     /// and scrolls.
@@ -48,13 +52,19 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         samp.mipFilter = .linear
         samp.sAddressMode = .clampToEdge
         samp.tAddressMode = .clampToEdge
+        let convert = MTLRenderPipelineDescriptor()
+        convert.vertexFunction = desc.vertexFunction
+        convert.fragmentFunction = library.makeFunction(name: "yuv_fragment")
+        convert.colorAttachments[0].pixelFormat = .bgra8Unorm
         guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc),
+              let convertPipeline = try? device.makeRenderPipelineState(descriptor: convert),
               let sampler = device.makeSamplerState(descriptor: samp) else {
             Log.screen.error("Metal setup failed: no pipeline or sampler")
             return nil
         }
         self.queue = queue
         self.pipeline = pipeline
+        self.convertPipeline = convertPipeline
         self.sampler = sampler
 
         view = MTKView(frame: frame, device: device)
@@ -70,6 +80,12 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         view.isPaused = true
         view.enableSetNeedsDisplay = true
         view.delegate = self
+    }
+
+    /// Pictures drawn since the last call.
+    func takeDraws() -> Int {
+        defer { draws = 0 }
+        return draws
     }
 
     /// Forget the picture: a new connection starts from nothing.
@@ -116,7 +132,8 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
                 if got.version != version {
                     if version == 0 { Log.screen.info("First picture: \(got.width)x\(got.height), version \(got.version)") }
                     version = got.version
-                    view.setNeedsDisplay()
+                    // Now, not at the next screen refresh: one refresh less of delay.
+                    view.draw()
                 }
                 return CGSize(width: Int(got.width), height: Int(got.height))
             }
@@ -125,27 +142,29 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         return CGSize(width: texture?.width ?? 0, height: texture?.height ?? 0)
     }
 
-    /// Take a GPU-decoded picture: wrap it as a texture for the next draw to copy in.
+    /// Take a GPU-decoded picture: wrap it (each plane, for YUV) as textures and draw it.
     private func show(_ buffer: CVPixelBuffer, version newVersion: UInt64) -> CGSize {
         let (w, h) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
+        let keep = CGSize(width: texture?.width ?? 0, height: texture?.height ?? 0)
         if textureCache == nil, let device = view.device {
             CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
         }
-        var wrapped: CVMetalTexture?
-        guard let cache = textureCache,
-              CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .bgra8Unorm, w, h, 0, &wrapped) == kCVReturnSuccess,
-              let wrapped, let source = CVMetalTextureGetTexture(wrapped) else {
-            Log.screen.error("Could not use a \(w)x\(h) decoded picture as a texture")
-            return CGSize(width: texture?.width ?? 0, height: texture?.height ?? 0)
+        guard let cache = textureCache, let frame = HardwareFrame(buffer, cache: cache) else {
+            let code = CVPixelBufferGetPixelFormatType(buffer)
+            Log.screen.error("Could not use a \(w)x\(h) decoded picture (format \(fourCC(code), privacy: .public)) as a texture")
+            return keep
         }
         if texture?.width != w || texture?.height != h {
             texture = makeTexture(width: w, height: h)
         }
-        if version == 0 { Log.screen.info("First picture (decoded on the GPU): \(w)x\(h), version \(newVersion)") }
+        if version == 0 {
+            Log.screen.info("First picture (decoded on the GPU): \(w)x\(h) \(fourCC(CVPixelBufferGetPixelFormatType(buffer)), privacy: .public), version \(newVersion)")
+        }
         // An older picture still waiting is simply replaced: only the newest is shown.
-        pendingFrame = HardwareFrame(wrapped: wrapped, texture: source, buffer: buffer)
+        pendingFrame = frame
         version = newVersion
-        view.setNeedsDisplay()
+        // Now, not at the next screen refresh: one refresh less of delay.
+        view.draw()
         return CGSize(width: w, height: h)
     }
 
@@ -158,7 +177,8 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     private func makeTexture(width: Int, height: Int) -> MTLTexture? {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height,
                                                             mipmapped: true)
-        desc.usage = .shaderRead
+        // Render target: YUV pictures are converted while being drawn into it.
+        desc.usage = [.shaderRead, .renderTarget]
         // Shared: the CPU writes changed areas straight in (Apple GPUs share memory).
         desc.storageMode = .shared
         let texture = view.device?.makeTexture(descriptor: desc)
@@ -195,6 +215,24 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
                                     sampler s [[sampler(0)]]) {
         return picture.sample(s, in.uv);
     }
+
+    // YUV (luma plane, then the interleaved chroma plane) to RGB, for VideoToolbox's own
+    // output. The range and matrix come with each picture (see YUVConversion).
+    struct Conversion {
+        float y_offset, y_scale, c_offset, c_scale;
+        float r_cr, g_cb, g_cr, b_cb;
+    };
+
+    fragment float4 yuv_fragment(Vertex in [[stage_in]], texture2d<float> luma [[texture(0)]],
+                                 texture2d<float> chroma [[texture(1)]], sampler s [[sampler(0)]],
+                                 constant Conversion &c [[buffer(0)]]) {
+        float y = (luma.sample(s, in.uv).r - c.y_offset) * c.y_scale;
+        float2 cbcr = (chroma.sample(s, in.uv).rg - c.c_offset) * c.c_scale;
+        float3 rgb = float3(y + c.r_cr * cbcr.y,
+                            y - c.g_cb * cbcr.x - c.g_cr * cbcr.y,
+                            y + c.b_cb * cbcr.x);
+        return float4(saturate(rgb), 1);
+    }
     """
 
     // MARK: MTKViewDelegate
@@ -208,18 +246,13 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     private func render() {
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let commands = queue.makeCommandBuffer() else { return }
-        if let frame = pendingFrame, let texture, frame.texture.width == texture.width, frame.texture.height == texture.height,
-           let blit = commands.makeBlitCommandEncoder() {
-            // GPU to GPU: the decoded picture into the mipmapped texture.
-            blit.copy(from: frame.texture, sourceSlice: 0, sourceLevel: 0,
-                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                      sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
-                      to: texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.endEncoding()
+        if let frame = pendingFrame, let texture, frame.width == texture.width, frame.height == texture.height {
+            if copyIn(frame, to: texture, commands) {
+                mipsStale = true
+                // The decoder may reuse the picture's memory once released: keep it until the copy is done.
+                commands.addCompletedHandler { _ in _ = frame }
+            }
             pendingFrame = nil
-            mipsStale = true
-            // The decoder may reuse the picture's memory once released: keep it until the copy is done.
-            commands.addCompletedHandler { _ in _ = frame }
         }
         if let texture, mipsStale, texture.mipmapLevelCount > 1, let blit = commands.makeBlitCommandEncoder() {
             blit.generateMipmaps(for: texture)
@@ -237,22 +270,110 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
             encoder.setFragmentTexture(texture, index: 0)
             encoder.setFragmentSamplerState(sampler, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            draws += 1
         }
         encoder.endEncoding()
         commands.present(drawable)
         commands.commit()
     }
+
+    /// Copy a GPU-decoded picture into `texture`: a plain copy for BGRA, a conversion for YUV.
+    private func copyIn(_ frame: HardwareFrame, to texture: MTLTexture, _ commands: MTLCommandBuffer) -> Bool {
+        switch frame.planes {
+        case .bgra(let source):
+            guard let blit = commands.makeBlitCommandEncoder() else { return false }
+            blit.copy(from: source, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                      to: texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.endEncoding()
+        case .yuv(let luma, let chroma, var conversion):
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = texture
+            pass.colorAttachments[0].loadAction = .dontCare
+            pass.colorAttachments[0].storeAction = .store
+            guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
+            // The whole texture: left, top, right, bottom in normalised device coordinates.
+            var rect = SIMD4<Float>(-1, 1, 1, -1)
+            encoder.setRenderPipelineState(convertPipeline)
+            encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+            encoder.setFragmentTexture(luma, index: 0)
+            encoder.setFragmentTexture(chroma, index: 1)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.setFragmentBytes(&conversion, length: MemoryLayout<YUVConversion>.size, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+        }
+        return true
+    }
 }
 
-/// A GPU-decoded picture and the texture wrapping it, kept alive until the GPU has copied it.
-private final class HardwareFrame: @unchecked Sendable {
-    let wrapped: CVMetalTexture
-    let texture: MTLTexture
-    let buffer: CVPixelBuffer
+/// A pixel format's four characters, for logs.
+private func fourCC(_ code: OSType) -> String {
+    String(decoding: withUnsafeBytes(of: code.bigEndian) { Array($0) }, as: UTF8.self)
+}
 
-    init(wrapped: CVMetalTexture, texture: MTLTexture, buffer: CVPixelBuffer) {
-        self.wrapped = wrapped
-        self.texture = texture
+/// How to turn one YUV picture's samples into RGB (laid out as `Conversion` in the shader).
+private struct YUVConversion {
+    var yOffset: Float, yScale: Float, cOffset: Float, cScale: Float
+    var rCr: Float, gCb: Float, gCr: Float, bCb: Float
+
+    /// `full`: full range (0-255) rather than video range (16-235, chroma 16-240).
+    /// `matrix`: the picture's YCbCr matrix attachment; BT.709 when it has none.
+    init(full: Bool, matrix: CFString?) {
+        // 10-bit samples sit in the top bits of 16, so the 8-bit fractions hold for both.
+        (yOffset, yScale) = full ? (0, 1) : (16 / 255, 255 / 219)
+        (cOffset, cScale) = (128 / 255, full ? 1 : 255 / 224)
+        switch matrix {
+        case kCVImageBufferYCbCrMatrix_ITU_R_601_4?: (rCr, gCb, gCr, bCb) = (1.402, 0.344136, 0.714136, 1.772)
+        case kCVImageBufferYCbCrMatrix_ITU_R_2020?: (rCr, gCb, gCr, bCb) = (1.4746, 0.164553, 0.571353, 1.8814)
+        default: (rCr, gCb, gCr, bCb) = (1.5748, 0.187324, 0.468124, 1.8556)
+        }
+    }
+}
+
+/// A GPU-decoded picture wrapped as Metal textures (one per plane), kept alive until the
+/// GPU has copied it.
+private final class HardwareFrame: @unchecked Sendable {
+    enum Planes {
+        case bgra(MTLTexture)
+        case yuv(luma: MTLTexture, chroma: MTLTexture, YUVConversion)
+    }
+
+    let buffer: CVPixelBuffer
+    let planes: Planes
+    let width: Int
+    let height: Int
+    /// The texture-cache wrappers; the textures are valid while these live.
+    private let wrapped: [CVMetalTexture]
+
+    init?(_ buffer: CVPixelBuffer, cache: CVMetalTextureCache) {
+        func wrap(_ plane: Int, _ format: MTLPixelFormat) -> CVMetalTexture? {
+            let planar = CVPixelBufferIsPlanar(buffer)
+            let w = planar ? CVPixelBufferGetWidthOfPlane(buffer, plane) : CVPixelBufferGetWidth(buffer)
+            let h = planar ? CVPixelBufferGetHeightOfPlane(buffer, plane) : CVPixelBufferGetHeight(buffer)
+            var t: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, format, w, h, plane, &t) == kCVReturnSuccess else { return nil }
+            return t
+        }
+        let code = CVPixelBufferGetPixelFormatType(buffer)
+        let name = fourCC(code)
         self.buffer = buffer
+        width = CVPixelBufferGetWidth(buffer)
+        height = CVPixelBufferGetHeight(buffer)
+        if code == kCVPixelFormatType_32BGRA {
+            guard let t = wrap(0, .bgra8Unorm), let tex = CVMetalTextureGetTexture(t) else { return nil }
+            wrapped = [t]
+            planes = .bgra(tex)
+            return
+        }
+        // Bi-planar YUV: "420f"/"444v"… are 8-bit, "xf20"/"x444"… 10-bit; "f" is full range.
+        let tenBit = name.hasPrefix("x")
+        let full = name.hasSuffix("f") || name.hasPrefix("xf")
+        guard ["420", "422", "444", "xf2", "xf4", "x42", "x44"].contains(where: name.hasPrefix),
+              let y = wrap(0, tenBit ? .r16Unorm : .r8Unorm), let c = wrap(1, tenBit ? .rg16Unorm : .rg8Unorm),
+              let luma = CVMetalTextureGetTexture(y), let chroma = CVMetalTextureGetTexture(c) else { return nil }
+        let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        wrapped = [y, c]
+        planes = .yuv(luma: luma, chroma: chroma, YUVConversion(full: full, matrix: matrix.map { $0 as CFString }))
     }
 }

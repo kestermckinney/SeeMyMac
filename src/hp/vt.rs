@@ -5,20 +5,23 @@
 //! "ask the Mac for a keyframe"), but decodes on the GPU. Pictures come out as BGRA
 //! [`PixelBuffer`]s that Metal can read directly, so no picture is copied by the CPU.
 //!
-//! VideoToolbox is Apple's own decoder, so it accepts the truncated slices Apple's encoder
-//! sends (see the module notes in `decode.rs`) without the software decoders' workarounds.
-//! Decoding is synchronous: each picture is ready when [`VtDecoder::feed_au`] returns.
+//! Decoding is asynchronous, so several pictures are in flight at once: decoding one 5K
+//! HEVC picture took ~31 ms on an iPhone 16 Pro Max, which one at a time is fewer pictures
+//! a second than the Mac sends. Finished pictures come back through [`VtDecoder::poll`].
 //!
-//! When VideoToolbox can't decode the stream at all (no decoder for the format), the
-//! decoder reports [`VtDecoder::unsupported`] and the caller falls back to software.
+//! When VideoToolbox can't decode the stream (no decoder for the format, or repeated
+//! failures), the decoder reports [`VtDecoder::unsupported`] and the caller falls back to
+//! software. H.264 starts in software on iOS (see [`super::decode::VideoDecoder::new`]).
 
 #![allow(non_upper_case_globals, non_snake_case)]
 
-use super::decode::{hevc_is_keyframe, hevc_type, Codec, Picture};
+use super::decode::{annexb, dump, hevc_is_keyframe, hevc_type, Codec, Picture};
 use super::rtp::is_keyframe;
 use anyhow::{anyhow, Result};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 type OSStatus = i32;
 type CFTypeRef = *const c_void;
@@ -49,10 +52,11 @@ struct OutputCallbackRecord {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    static kCFAllocatorNull: CFAllocatorRef;
     static kCFBooleanTrue: CFTypeRef;
     static kCFTypeDictionaryKeyCallBacks: [u8; 0];
     static kCFTypeDictionaryValueCallBacks: [u8; 0];
+    static kCFTypeArrayCallBacks: [u8; 0];
+    fn CFArrayCreate(alloc: CFAllocatorRef, values: *const CFTypeRef, count: isize, callbacks: *const c_void) -> CFTypeRef;
     fn CFDictionaryCreate(alloc: CFAllocatorRef, keys: *const CFTypeRef, values: *const CFTypeRef, count: isize, key_callbacks: *const c_void, value_callbacks: *const c_void) -> CFDictionaryRef;
     fn CFNumberCreate(alloc: CFAllocatorRef, number_type: isize, value: *const c_void) -> CFTypeRef;
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
@@ -64,6 +68,7 @@ extern "C" {
     fn CMVideoFormatDescriptionCreateFromH264ParameterSets(alloc: CFAllocatorRef, count: usize, sets: *const *const u8, sizes: *const usize, nal_length_size: i32, out: *mut CMFormatDescriptionRef) -> OSStatus;
     fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(alloc: CFAllocatorRef, count: usize, sets: *const *const u8, sizes: *const usize, nal_length_size: i32, extensions: CFDictionaryRef, out: *mut CMFormatDescriptionRef) -> OSStatus;
     fn CMBlockBufferCreateWithMemoryBlock(alloc: CFAllocatorRef, memory: *mut c_void, length: usize, block_allocator: CFAllocatorRef, custom_source: *const c_void, offset: usize, data_length: usize, flags: u32, out: *mut CMBlockBufferRef) -> OSStatus;
+    fn CMBlockBufferReplaceDataBytes(source: *const c_void, block: CMBlockBufferRef, offset: usize, length: usize) -> OSStatus;
     fn CMSampleBufferCreateReady(alloc: CFAllocatorRef, data: CMBlockBufferRef, format: CMFormatDescriptionRef, samples: isize, timing_entries: isize, timing: *const c_void, size_entries: isize, sizes: *const usize, out: *mut CMSampleBufferRef) -> OSStatus;
 }
 
@@ -72,6 +77,7 @@ extern "C" {
     fn VTDecompressionSessionCreate(alloc: CFAllocatorRef, format: CMFormatDescriptionRef, decoder_spec: CFDictionaryRef, destination: CFDictionaryRef, callback: *const OutputCallbackRecord, out: *mut VTDecompressionSessionRef) -> OSStatus;
     fn VTDecompressionSessionDecodeFrame(session: VTDecompressionSessionRef, sample: CMSampleBufferRef, flags: u32, refcon: *mut c_void, info: *mut u32) -> OSStatus;
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
+    fn VTDecompressionSessionWaitForAsynchronousFrames(session: VTDecompressionSessionRef) -> OSStatus;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -81,12 +87,22 @@ extern "C" {
     static kCVPixelBufferIOSurfacePropertiesKey: CFTypeRef;
     fn CVPixelBufferGetWidth(buffer: CVImageBufferRef) -> usize;
     fn CVPixelBufferGetHeight(buffer: CVImageBufferRef) -> usize;
+    fn CVPixelBufferGetPixelFormatType(buffer: CVImageBufferRef) -> u32;
 }
 
 const kCFNumberSInt32Type: isize = 3;
-/// 'BGRA'
-const kCVPixelFormatType_32BGRA: i32 = 0x4247_5241;
+/// The picture formats asked of VideoToolbox, preferred first: its own YUV output (Apple's
+/// stream is BT.709 full range), which the app converts while copying it in on the GPU, and
+/// BGRA last, which VideoToolbox would convert itself at a cost for every 5K picture.
+const OUTPUT_FORMATS: [&[u8; 4]; 13] = [
+    b"444f", b"xf44", b"444v", b"x444", // 4:4:4, 8 and 10 bit, full and video range
+    b"420f", b"xf20", b"420v", b"x420", // 4:2:0
+    b"422f", b"xf22", b"422v", b"x422", // 4:2:2
+    b"BGRA",
+];
 const kVTDecodeInfo_FrameDropped: u32 = 1 << 1;
+const kVTDecodeFrame_EnableAsynchronousDecompression: u32 = 1 << 0;
+const kCMBlockBufferAssureMemoryNowFlag: u32 = 1 << 0;
 /// No decoder for this format here (kVTCouldNotFindVideoDecoderErr).
 const kVTCouldNotFindVideoDecoderErr: OSStatus = -12906;
 /// The decoder can't handle this stream's profile or format (kVTVideoDecoderUnsupportedDataFormatErr).
@@ -116,6 +132,12 @@ impl PixelBuffer {
         unsafe { CVPixelBufferGetHeight(self.0.as_ptr()) as u32 }
     }
 
+    /// The pixel format as its four characters ("444f", "BGRA"…).
+    pub fn format(&self) -> String {
+        let code = unsafe { CVPixelBufferGetPixelFormatType(self.0.as_ptr()) };
+        String::from_utf8_lossy(&code.to_be_bytes()).into_owned()
+    }
+
     /// Hand the reference to C: the `CVPixelBufferRef`, which the receiver releases.
     pub fn into_raw(self) -> *mut c_void {
         let p = self.0.as_ptr();
@@ -139,23 +161,40 @@ impl Drop for PixelBuffer {
 
 impl std::fmt::Debug for PixelBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PixelBuffer({}x{})", self.width(), self.height())
+        write!(f, "PixelBuffer({}x{} {})", self.width(), self.height(), self.format())
     }
 }
 
-/// What the output callback hands back from one synchronous decode.
-struct Output {
-    status: OSStatus,
-    picture: Option<PixelBuffer>,
+/// What the output callback hands back, shared between it and the decoder.
+#[derive(Default)]
+struct Outputs {
+    /// The newest decoded picture not yet taken (only the newest is shown).
+    latest: Option<PixelBuffer>,
+    /// A picture failed since the last take (VideoToolbox's status).
+    error: Option<OSStatus>,
+    /// When each picture in flight was handed over, oldest first.
+    submitted: std::collections::VecDeque<Instant>,
+    /// (pictures, total and worst handover-to-output time) since the last `take_latency`.
+    latency: (u32, Duration, Duration),
 }
 
-extern "C" fn on_output(_session: *mut c_void, frame: *mut c_void, status: OSStatus, _flags: u32, image: CVImageBufferRef, _pts: CMTime, _duration: CMTime) {
-    // `frame` is the `Output` passed to VTDecompressionSessionDecodeFrame, which is still
-    // waiting for this synchronous decode to finish.
-    let Some(out) = (unsafe { (frame as *mut Output).as_mut() }) else { return };
-    out.status = status;
-    if status == 0 {
-        out.picture = unsafe { PixelBuffer::retain(image) };
+extern "C" fn on_output(refcon: *mut c_void, _frame: *mut c_void, status: OSStatus, flags: u32, image: CVImageBufferRef, _pts: CMTime, _duration: CMTime) {
+    // `refcon` is the decoder's `Outputs`, which outlives its session (closing a session
+    // waits for the pictures in flight).
+    let Some(outputs) = (unsafe { (refcon as *const Mutex<Outputs>).as_ref() }) else { return };
+    let mut o = outputs.lock().unwrap();
+    if let Some(t) = o.submitted.pop_front() {
+        let l = t.elapsed();
+        o.latency.0 += 1;
+        o.latency.1 += l;
+        o.latency.2 = o.latency.2.max(l);
+    }
+    if status != 0 {
+        o.error = Some(status);
+    } else if flags & kVTDecodeInfo_FrameDropped == 0 {
+        if let Some(p) = unsafe { PixelBuffer::retain(image) } {
+            o.latest = Some(p);
+        }
     }
 }
 
@@ -168,13 +207,27 @@ pub struct VtDecoder {
     await_key: bool,
     reset_pending: bool,
     unsupported: bool,
+    /// When recent pictures failed to decode, oldest first (at most [`STRIKES`]).
+    failures: std::collections::VecDeque<Instant>,
+    /// Filled by the output callback.
+    outputs: Arc<Mutex<Outputs>>,
+    /// The first picture's format has been logged.
+    logged_format: bool,
 }
+
+/// Pictures failing within [`STRIKE_WINDOW`] before giving up on VideoToolbox for the
+/// stream. Lost packets don't count (incomplete pictures never reach the decoder), so
+/// repeated failures mean VideoToolbox can't follow what this Mac sends: for one Mac's
+/// H.264, about one slice in five failed with status -8969 (bad data) while the software
+/// decoder took them all.
+const STRIKES: usize = 3;
+const STRIKE_WINDOW: Duration = Duration::from_secs(30);
 
 impl VtDecoder {
     /// `params`: SPS and PPS for H.264; VPS, SPS and PPS for HEVC (any may be missing).
     pub fn new(codec: Codec, params: &[Vec<u8>]) -> Self {
         let n = if codec == Codec::Avc { 2 } else { 3 };
-        let mut d = Self { codec, params: vec![None; n], format: ptr::null(), session: ptr::null_mut(), await_key: true, reset_pending: false, unsupported: false };
+        let mut d = Self { codec, params: vec![None; n], format: ptr::null(), session: ptr::null_mut(), await_key: true, reset_pending: false, unsupported: false, failures: Default::default(), outputs: Default::default(), logged_format: false };
         match codec {
             Codec::Avc => {
                 for (i, p) in params.iter().take(2).enumerate() {
@@ -244,6 +297,8 @@ impl VtDecoder {
     fn close(&mut self) {
         unsafe {
             if !self.session.is_null() {
+                // No callback may run once the session is gone.
+                VTDecompressionSessionWaitForAsynchronousFrames(self.session);
                 VTDecompressionSessionInvalidate(self.session);
                 CFRelease(self.session);
             }
@@ -253,6 +308,7 @@ impl VtDecoder {
         }
         self.session = ptr::null_mut();
         self.format = ptr::null();
+        *self.outputs.lock().unwrap() = Outputs::default();
     }
 
     /// Make the format description and session from the parameter sets, if not made yet.
@@ -277,16 +333,26 @@ impl VtDecoder {
         self.format = format;
 
         let destination = unsafe {
-            let bgra = CFNumberCreate(ptr::null(), kCFNumberSInt32Type, &kCVPixelFormatType_32BGRA as *const i32 as *const c_void);
+            let numbers: Vec<CFTypeRef> = OUTPUT_FORMATS
+                .iter()
+                .map(|code| {
+                    let v = u32::from_be_bytes(**code) as i32;
+                    CFNumberCreate(ptr::null(), kCFNumberSInt32Type, &v as *const i32 as *const c_void)
+                })
+                .collect();
+            let formats = CFArrayCreate(ptr::null(), numbers.as_ptr(), numbers.len() as isize, kCFTypeArrayCallBacks.as_ptr() as _);
             let surface = CFDictionaryCreate(ptr::null(), ptr::null(), ptr::null(), 0, kCFTypeDictionaryKeyCallBacks.as_ptr() as _, kCFTypeDictionaryValueCallBacks.as_ptr() as _);
             let keys = [kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferIOSurfacePropertiesKey];
-            let values = [bgra, kCFBooleanTrue, surface];
+            let values = [formats, kCFBooleanTrue, surface];
             let d = CFDictionaryCreate(ptr::null(), keys.as_ptr(), values.as_ptr(), 3, kCFTypeDictionaryKeyCallBacks.as_ptr() as _, kCFTypeDictionaryValueCallBacks.as_ptr() as _);
-            CFRelease(bgra);
+            for n in numbers {
+                CFRelease(n);
+            }
+            CFRelease(formats);
             CFRelease(surface);
             d
         };
-        let callback = OutputCallbackRecord { callback: on_output, refcon: ptr::null_mut() };
+        let callback = OutputCallbackRecord { callback: on_output, refcon: Arc::as_ptr(&self.outputs) as *mut c_void };
         let mut session: VTDecompressionSessionRef = ptr::null_mut();
         let status = unsafe { VTDecompressionSessionCreate(ptr::null(), self.format, ptr::null(), destination, &callback, &mut session) };
         unsafe { CFRelease(destination) };
@@ -332,6 +398,13 @@ impl VtDecoder {
             sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             sample.extend_from_slice(nal);
         }
+        if !sample.is_empty() && !(self.await_key && !key) {
+            // SEEMYMAC_HP_DUMP records the stream for offline replay (as the software decoders do).
+            let params: Vec<&[u8]> = self.params.iter().map(|p| p.as_deref().unwrap_or(&[])).collect();
+            for nal in nals.iter().filter(|n| !n.is_empty()) {
+                dump(&annexb(nal), &params);
+            }
+        }
         if sample.is_empty() || (self.await_key && !key) {
             return Ok(None);
         }
@@ -343,33 +416,94 @@ impl VtDecoder {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(e) => {
+                log::warn!("HP: {e:#}");
                 self.mark_broken();
                 return Err(e);
             }
         }
-        match self.decode(&mut sample) {
-            Ok(Some(pb)) => {
-                self.await_key = false;
-                Ok(Some(Picture { width: pb.width(), height: pb.height(), scale: 1, hardware: Some(pb) }))
+        if let Err(e) = self.submit(&sample) {
+            return Err(self.broke(e));
+        }
+        // Optimistic: an error coming back later breaks the chain again.
+        if key {
+            self.await_key = false;
+        }
+        self.poll()
+    }
+
+    /// The newest picture finished since the last call, if any. `Err` means one failed.
+    pub fn poll(&mut self) -> Result<Option<Picture>> {
+        let (error, latest) = {
+            let mut o = self.outputs.lock().unwrap();
+            (o.error.take(), o.latest.take())
+        };
+        if let Some(status) = error {
+            return Err(self.broke(anyhow!("VideoToolbox decode error (status {status})")));
+        }
+        if let Some(pb) = &latest {
+            if !self.logged_format {
+                self.logged_format = true;
+                log::info!("HP: VideoToolbox pictures are {}x{} {}", pb.width(), pb.height(), pb.format());
             }
-            Ok(None) => Ok(None),
-            Err(e) => {
-                // A failed session (the app went to the background, say) can't be reused:
-                // start a new one at the next keyframe.
-                self.close();
-                self.mark_broken();
-                Err(e)
-            }
+        }
+        Ok(latest.map(|pb| Picture { width: pb.width(), height: pb.height(), scale: 1, hardware: Some(pb) }))
+    }
+
+    /// Wait for every picture in flight; the newest (tests, replay).
+    pub fn finish(&mut self) -> Result<Option<Picture>> {
+        if !self.session.is_null() {
+            unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session) };
+        }
+        self.poll()
+    }
+
+    /// Pictures handed over and not yet back.
+    pub fn busy(&self) -> bool {
+        !self.outputs.lock().unwrap().submitted.is_empty()
+    }
+
+    /// Pictures decoded since the last call, with the total and worst time each took from
+    /// handover to output.
+    pub fn take_latency(&mut self) -> (u32, Duration, Duration) {
+        std::mem::take(&mut self.outputs.lock().unwrap().latency)
+    }
+
+    /// A picture failed: log it, count it against VideoToolbox, and start a new session at the
+    /// next keyframe (a failed session, after the app went to the background say, can't be reused).
+    fn broke(&mut self, e: anyhow::Error) -> anyhow::Error {
+        log::warn!("HP: {e:#}; waiting for a keyframe");
+        self.failed(Instant::now());
+        self.close();
+        self.mark_broken();
+        e
+    }
+
+    /// A picture failed to decode at `at`. After [`STRIKES`] within [`STRIKE_WINDOW`],
+    /// VideoToolbox can't follow this stream.
+    fn failed(&mut self, at: Instant) {
+        self.failures.push_back(at);
+        while self.failures.len() > STRIKES {
+            self.failures.pop_front();
+        }
+        if self.failures.len() == STRIKES && at.duration_since(self.failures[0]) <= STRIKE_WINDOW {
+            log::warn!("HP: VideoToolbox failed on {STRIKES} pictures within {} s", STRIKE_WINDOW.as_secs());
+            self.unsupported = true;
         }
     }
 
-    fn decode(&mut self, sample: &mut [u8]) -> Result<Option<PixelBuffer>> {
+    /// Hand one picture's slices to the session; it comes back through `on_output`.
+    fn submit(&mut self, sample: &[u8]) -> Result<()> {
         let len = sample.len();
         let mut block: CMBlockBufferRef = ptr::null_mut();
-        // Wraps `sample` without copying it: decoding finishes before this returns.
-        let status = unsafe { CMBlockBufferCreateWithMemoryBlock(ptr::null(), sample.as_mut_ptr() as *mut c_void, len, kCFAllocatorNull, ptr::null(), 0, len, 0, &mut block) };
+        // A copy the block buffer owns: decoding outlives this call.
+        let status = unsafe { CMBlockBufferCreateWithMemoryBlock(ptr::null(), ptr::null_mut(), len, ptr::null(), ptr::null(), 0, len, kCMBlockBufferAssureMemoryNowFlag, &mut block) };
         if status != 0 {
             return Err(anyhow!("CMBlockBuffer failed (status {status})"));
+        }
+        let status = unsafe { CMBlockBufferReplaceDataBytes(sample.as_ptr() as *const c_void, block, 0, len) };
+        if status != 0 {
+            unsafe { CFRelease(block) };
+            return Err(anyhow!("CMBlockBuffer copy failed (status {status})"));
         }
         let mut buffer: CMSampleBufferRef = ptr::null_mut();
         let status = unsafe { CMSampleBufferCreateReady(ptr::null(), block, self.format, 1, 0, ptr::null(), 1, &len, &mut buffer) };
@@ -377,18 +511,14 @@ impl VtDecoder {
         if status != 0 {
             return Err(anyhow!("CMSampleBuffer failed (status {status})"));
         }
-        let mut out = Output { status: 0, picture: None };
+        self.outputs.lock().unwrap().submitted.push_back(Instant::now());
         let mut info = 0u32;
-        // Flags 0: decode synchronously, so `out` is filled before this returns.
-        let status = unsafe { VTDecompressionSessionDecodeFrame(self.session, buffer, 0, &mut out as *mut Output as *mut c_void, &mut info) };
+        let status = unsafe { VTDecompressionSessionDecodeFrame(self.session, buffer, kVTDecodeFrame_EnableAsynchronousDecompression, ptr::null_mut(), &mut info) };
         unsafe { CFRelease(buffer) };
-        if status != 0 || out.status != 0 {
-            return Err(anyhow!("VideoToolbox decode error (status {})", if status != 0 { status } else { out.status }));
+        if status != 0 {
+            return Err(anyhow!("VideoToolbox decode error (status {status})"));
         }
-        if info & kVTDecodeInfo_FrameDropped != 0 {
-            return Ok(None);
-        }
-        Ok(out.picture)
+        Ok(())
     }
 }
 
@@ -401,6 +531,12 @@ impl Drop for VtDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed one access unit and wait for it (decoding is asynchronous).
+    fn decode(d: &mut VtDecoder, nals: &[Vec<u8>]) -> Result<Option<Picture>> {
+        let fed = d.feed_au(nals)?;
+        Ok(d.finish()?.or(fed))
+    }
 
     /// Split an Annex B stream into its NAL units.
     fn nals(stream: &[u8]) -> Vec<Vec<u8>> {
@@ -435,7 +571,7 @@ mod tests {
         let mut d = VtDecoder::new(Codec::Avc, &[sps, pps]);
         let mut pictures = 0;
         for u in &units {
-            if let Some(p) = d.feed_au(std::slice::from_ref(u)).unwrap() {
+            if let Some(p) = decode(&mut d, std::slice::from_ref(u)).unwrap() {
                 assert_eq!((p.width, p.height), (64, 48));
                 let pb = p.hardware.unwrap();
                 assert_eq!((pb.width(), pb.height()), (64, 48));
@@ -451,9 +587,12 @@ mod tests {
         let mut d = VtDecoder::new(Codec::Hevc, &[]);
         let mut pictures = 0;
         for u in nals(include_bytes!("testdata/selftest444.h265")) {
-            match d.feed_au(&[u]) {
+            match decode(&mut d, &[u]) {
                 Ok(Some(p)) => {
                     assert_eq!((p.width, p.height), (160, 96));
+                    let format = p.hardware.unwrap().format();
+                    println!("HEVC 4:4:4 decodes to {format}");
+                    assert!(OUTPUT_FORMATS.iter().any(|f| f.as_slice() == format.as_bytes()), "{format}");
                     pictures += 1;
                 }
                 Ok(None) => {}
@@ -470,16 +609,132 @@ mod tests {
         let pps = units.iter().find(|n| n[0] & 0x1f == 8).unwrap().clone();
         let slices: Vec<_> = units.iter().filter(|n| (1..=5).contains(&(n[0] & 0x1f))).cloned().collect();
         let mut d = VtDecoder::new(Codec::Avc, &[sps, pps]);
-        assert!(d.feed_au(&slices[..1]).unwrap().is_some());
+        assert!(decode(&mut d, &slices[..1]).unwrap().is_some());
         d.mark_broken();
         // The next slices aren't keyframes: dropped until one comes.
         for s in &slices[1..] {
             if !is_keyframe(s) {
-                assert!(d.feed_au(std::slice::from_ref(s)).unwrap().is_none());
+                assert!(decode(&mut d, std::slice::from_ref(s)).unwrap().is_none());
             }
         }
         assert!(d.waiting_for_keyframe());
-        assert!(d.feed_au(&slices[..1]).unwrap().is_some());
+        assert!(decode(&mut d, &slices[..1]).unwrap().is_some());
         assert!(!d.waiting_for_keyframe());
+    }
+
+    fn h264() -> (Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+        let units = nals(include_bytes!("testdata/selftest.h264"));
+        let sps = units.iter().find(|n| n[0] & 0x1f == 7).unwrap().clone();
+        let pps = units.iter().find(|n| n[0] & 0x1f == 8).unwrap().clone();
+        let slices = units.iter().filter(|n| (1..=5).contains(&(n[0] & 0x1f))).cloned().collect();
+        (sps, pps, slices)
+    }
+
+    #[test]
+    fn keeps_several_pictures_in_flight() {
+        let (sps, pps, slices) = h264();
+        let mut d = VtDecoder::new(Codec::Avc, &[sps, pps]);
+        // Handed over without waiting for any.
+        for s in &slices {
+            d.feed_au(std::slice::from_ref(s)).unwrap();
+        }
+        d.finish().unwrap();
+        assert!(!d.busy());
+        let (n, total, worst) = d.take_latency();
+        assert_eq!(n, 3, "every picture came back and was timed");
+        assert!(worst <= total && total > Duration::ZERO);
+        assert!(d.poll().unwrap().is_none(), "nothing left once taken");
+    }
+
+    #[test]
+    fn gives_up_after_repeated_failures() {
+        let (sps, pps, _) = h264();
+        let mut d = VtDecoder::new(Codec::Avc, &[sps, pps]);
+        let t = Instant::now();
+        d.failed(t);
+        d.failed(t + Duration::from_secs(5));
+        assert!(!d.unsupported());
+        d.failed(t + Duration::from_secs(20));
+        assert!(d.unsupported());
+    }
+
+    #[test]
+    fn occasional_failures_are_tolerated() {
+        let (sps, pps, _) = h264();
+        let mut d = VtDecoder::new(Codec::Avc, &[sps, pps]);
+        let t = Instant::now();
+        // Three failures, but never three within the window.
+        for s in [0, 20, 40, 60, 80] {
+            d.failed(t + Duration::from_secs(s));
+        }
+        assert!(!d.unsupported());
+    }
+
+    #[test]
+    fn hevc_starts_on_the_gpu_and_h264_in_software() {
+        use super::super::decode::VideoDecoder;
+        let (sps, pps, _) = h264();
+        assert!(matches!(VideoDecoder::new(Codec::Hevc, &[]), VideoDecoder::Vt(_)));
+        assert!(matches!(VideoDecoder::new(Codec::Avc, &[sps, pps]), VideoDecoder::Avc(_)));
+    }
+
+    #[test]
+    fn unsupported_hands_over_to_software() {
+        use super::super::decode::VideoDecoder;
+        let (sps, pps, slices) = h264();
+        let mut dec = VideoDecoder::Vt(VtDecoder::new(Codec::Avc, &[sps, pps]));
+        let VideoDecoder::Vt(d) = &mut dec else { unreachable!() };
+        d.unsupported = true;
+        let mut bgra = vec![];
+        // The software decoder takes over with the same parameter sets and decodes the keyframe.
+        dec.feed_au(&slices[..1], &mut bgra).unwrap();
+        let p = dec.finish(&mut bgra).unwrap();
+        assert!(matches!(dec, VideoDecoder::Avc(_)));
+        assert_eq!(p.map(|p| (p.width, p.height)), Some((64, 48)));
+        assert_eq!(bgra.len(), 64 * 48 * 4);
+    }
+
+    /// Replay a stream recorded with SEEMYMAC_HP_DUMP through VideoToolbox, one line per slice:
+    /// SEEMYMAC_REPLAY=file (SIMCTL_CHILD_SEEMYMAC_REPLAY in the simulator) cargo test ... replay -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn replay() {
+        let Some(path) = std::env::var_os("SEEMYMAC_REPLAY") else { return };
+        let units = nals(&std::fs::read(path).unwrap());
+        let sps = units.iter().find(|n| n[0] & 0x1f == 7).unwrap().clone();
+        let pps = units.iter().find(|n| n[0] & 0x1f == 8).unwrap().clone();
+        let mut d = VtDecoder::new(Codec::Avc, &[sps, pps]);
+        let (mut ok, mut failed) = (0, 0);
+        for (i, u) in units.iter().enumerate().filter(|(_, n)| (1..=5).contains(&(n[0] & 0x1f))) {
+            let rbsp: Vec<u8> = {
+                let mut out = vec![];
+                let mut zeros = 0;
+                for &b in &u[1..u.len().min(40)] {
+                    if zeros >= 2 && b == 3 { zeros = 0; continue; }
+                    zeros = if b == 0 { zeros + 1 } else { 0 };
+                    out.push(b);
+                }
+                out
+            };
+            let mut pos = 0usize;
+            let mut ue = || {
+                let bit = |p: usize| (rbsp[p / 8] >> (7 - p % 8)) & 1;
+                let mut z = 0;
+                while bit(pos) == 0 { z += 1; pos += 1; }
+                pos += 1;
+                let mut v = 0u32;
+                for _ in 0..z { v = v << 1 | bit(pos) as u32; pos += 1; }
+                (1 << z) - 1 + v
+            };
+            let (first_mb, slice_type) = (ue(), ue());
+            let r = decode(&mut d, std::slice::from_ref(u));
+            let what = match &r {
+                Ok(Some(_)) => { ok += 1; "ok".to_string() }
+                Ok(None) => "skipped".to_string(),
+                Err(e) => { failed += 1; format!("{e:#}") }
+            };
+            println!("#{i:4} nal {} ref {} slice_type {slice_type} first_mb {first_mb} {:6} bytes key {} -> {what}", u[0] & 0x1f, u[0] >> 5 & 3, u.len(), is_keyframe(u));
+        }
+        println!("{ok} pictures, {failed} failed");
     }
 }

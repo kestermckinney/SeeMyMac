@@ -262,6 +262,54 @@ pub extern "C" fn smm_session_copy_hardware_frame(s: *const SmmSession, since_ve
     ptr::null_mut()
 }
 
+pub const SMM_DECODER_NONE: i32 = 0;
+pub const SMM_DECODER_ZRLE: i32 = 1;
+pub const SMM_DECODER_H264_SOFTWARE: i32 = 2;
+pub const SMM_DECODER_HEVC_SOFTWARE: i32 = 3;
+pub const SMM_DECODER_H264_GPU: i32 = 4;
+pub const SMM_DECODER_HEVC_GPU: i32 = 5;
+
+/// How the picture kept up over the last second or so (see [`smm_session_stats`]).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct SmmStats {
+    /// SMM_DECODER_*.
+    pub decoder: i32,
+    pub pictures_per_sec: f32,
+    /// Time inside the decoder per picture, mean and worst.
+    pub decode_ms: f32,
+    pub decode_ms_max: f32,
+    /// How long the oldest network packet waited for the decoder (High Performance).
+    pub behind_ms: f32,
+    /// Times the video fell over a second behind and its backlog was dropped, this session.
+    pub dropped: u32,
+}
+
+/// The session's latest stats. Measurements older than 2.5 s (a screen that stopped
+/// changing) count as idle: no pictures.
+#[no_mangle]
+pub extern "C" fn smm_session_stats(s: *const SmmSession) -> SmmStats {
+    use see_my_mac::rfb::Decoder;
+    let Some(s) = session(s) else { return SmmStats::default() };
+    let st = s.handle.fb.lock().unwrap().stats;
+    let fresh = st.at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500));
+    SmmStats {
+        decoder: match st.decoder {
+            Decoder::None => SMM_DECODER_NONE,
+            Decoder::Zrle => SMM_DECODER_ZRLE,
+            Decoder::H264Software => SMM_DECODER_H264_SOFTWARE,
+            Decoder::HevcSoftware => SMM_DECODER_HEVC_SOFTWARE,
+            Decoder::H264Gpu => SMM_DECODER_H264_GPU,
+            Decoder::HevcGpu => SMM_DECODER_HEVC_GPU,
+        },
+        pictures_per_sec: if fresh { st.pictures_per_sec } else { 0.0 },
+        decode_ms: if fresh { st.decode_ms } else { 0.0 },
+        decode_ms_max: if fresh { st.decode_ms_max } else { 0.0 },
+        behind_ms: if fresh { st.behind_ms } else { 0.0 },
+        dropped: st.dropped,
+    }
+}
+
 /// Move the pointer to (x, y) in remote pixels with `buttons` held
 /// (bit 0 left, 1 middle, 2 right, 3/4 scroll up/down, 5/6 scroll left/right).
 #[no_mangle]
@@ -384,6 +432,26 @@ mod tests {
         let mut got = Vec::new();
         smm_session_upload(s, w, h, since, everything, Some(collect), &mut got as *mut _ as *mut c_void);
         got
+    }
+
+    #[test]
+    fn stats_go_idle_when_old() {
+        use see_my_mac::rfb::{Decoder, Stats};
+        let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let (in_tx, _in_rx) = std::sync::mpsc::channel();
+        let fb = std::sync::Arc::new(std::sync::Mutex::new(rfb::Framebuffer::default()));
+        let closer: rfb::Closer = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let s = Box::into_raw(Box::new(SmmSession { handle: Handle::from_parts(ev_rx, fb.clone(), in_tx, closer) }));
+        assert_eq!(smm_session_stats(s), SmmStats::default());
+        let now = std::time::Instant::now();
+        let st = Stats { decoder: Decoder::HevcGpu, pictures_per_sec: 30.0, decode_ms: 12.0, decode_ms_max: 20.0, behind_ms: 40.0, dropped: 2, at: Some(now) };
+        fb.lock().unwrap().stats = st;
+        let got = smm_session_stats(s);
+        assert_eq!((got.decoder, got.pictures_per_sec, got.decode_ms, got.dropped), (SMM_DECODER_HEVC_GPU, 30.0, 12.0, 2));
+        fb.lock().unwrap().stats.at = now.checked_sub(std::time::Duration::from_secs(3));
+        let idle = smm_session_stats(s);
+        assert_eq!((idle.pictures_per_sec, idle.decode_ms, idle.dropped), (0.0, 0.0, 2));
+        smm_session_free(s);
     }
 
     #[test]

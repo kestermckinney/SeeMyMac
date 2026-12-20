@@ -23,7 +23,13 @@ ios/generate.sh --debug     # quicker Rust rebuilds; without --debug: a release 
 open ios/SeeMyMac.xcodeproj
 ```
 
-Run `ios/build-core.sh` again after changing any Rust code. The simulator build is for
+Run `ios/build-core.sh` again after changing any Rust code.
+
+To run on an iPhone, connect it, pick it as the run destination in Xcode and press Run.
+Signing is automatic with the team in `project.yml` (2PY624KHXH); the first time, Xcode
+registers the phone and makes a development profile, and the phone asks you to trust the
+developer under Settings → General → VPN & Device Management. For speed on the phone,
+build the core with `ios/generate.sh` (without `--debug`). The simulator build is for
 Apple silicon only.
 
 Test the C interface with `cargo test -p seemymac_ffi`.
@@ -65,13 +71,23 @@ Test the C interface with `cargo test -p seemymac_ffi`.
   command-line tool on iOS).
 
 - Apple High Performance (per Mac, the default for new ones; needs macOS 14+ on Apple
-  silicon). The protocol is the shared Rust code in hp/. On iOS its video is decoded by
+  silicon). The protocol is the shared Rust code in hp/. HEVC video is decoded by
   VideoToolbox (`src/hp/vt.rs`) into BGRA `CVPixelBuffer`s that never leave the GPU: the
-  renderer wraps each one as a Metal texture and blits it into its mipmapped texture. If
-  VideoToolbox can't decode the stream, the built-in software decoders take over. Not yet:
+  renderer wraps each one as a Metal texture and blits it into its mipmapped texture.
+  Decoding is asynchronous, several pictures in flight: one 5K picture takes ~31 ms on an
+  iPhone 16 Pro Max, so one at a time can't keep up with the Mac. VideoToolbox hands back
+  its own YUV (4:4:4 for Apple's HEVC), converted to RGB on the GPU while being copied in,
+  rather than converting every picture to BGRA itself. If
+  VideoToolbox fails on 3 pictures within 30 s, the built-in software decoder takes over.
+  H.264 is decoded in software: on a recording of one Mac's H.264 stream, VideoToolbox
+  rejected about one slice in five (status -8969) that the software decoder took whole.
+  `SEEMYMAC_HP_VT_H264=1` tries VideoToolbox for H.264 anyway (worth trying on a real
+  iPhone, whose decoder may differ from the simulator's). Not yet:
   audio, virtual displays, file copy.
 
-  The VideoToolbox tests run inside the simulator:
+  The VideoToolbox tests run inside the simulator. A stream recorded with
+  `SEEMYMAC_HP_DUMP=file` replays through VideoToolbox, one line per slice, with
+  `SIMCTL_CHILD_SEEMYMAC_REPLAY=file` and `hp::vt::tests::replay -- --ignored --nocapture`.
 
   ```sh
   CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn <simulator id>" \
@@ -81,3 +97,6 @@ Test the C interface with `cargo test -p seemymac_ffi`.
 ## Next
 
 - High Performance audio (AudioToolbox, as on macOS), then RDP
+- Landscape on a phone: full screen, with the controls behind a small button
+- Each new picture is drawn at once, and the display link runs at up to 120 Hz
+- Options → Show Stats overlays the decoder, pictures per second, decode time and lag

@@ -88,6 +88,100 @@ pub struct Framebuffer {
     /// Apple High Performance on iOS: the picture decoded on the GPU (VideoToolbox), in
     /// place of `bgra`, which stays empty.
     pub hardware: Option<crate::hp::decode::HardwareFrame>,
+    /// How the picture is keeping up, updated about once a second (for a stats overlay).
+    pub stats: Stats,
+}
+
+/// What decodes the picture.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Decoder {
+    #[default]
+    None,
+    /// VNC: ZRLE, on the CPU.
+    Zrle,
+    H264Software,
+    HevcSoftware,
+    /// VideoToolbox (iOS).
+    H264Gpu,
+    HevcGpu,
+}
+
+/// How the picture kept up over the last second or so.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Stats {
+    pub decoder: Decoder,
+    pub pictures_per_sec: f32,
+    /// Time inside the decoder per picture (decoding threads may add more out of sight).
+    pub decode_ms: f32,
+    pub decode_ms_max: f32,
+    /// How long the oldest network packet waited for the decoder (Apple High Performance).
+    pub behind_ms: f32,
+    /// Times the video fell so far behind that its backlog was dropped, this session.
+    pub dropped: u32,
+    /// When these were measured.
+    pub at: Option<Instant>,
+}
+
+/// Counts pictures and decoding time, and publishes [`Stats`] to a framebuffer once a second.
+pub(crate) struct StatsMeter {
+    since: Instant,
+    pictures: u32,
+    busy: Duration,
+    worst: Duration,
+    waited: Duration,
+    pub dropped: u32,
+}
+
+impl StatsMeter {
+    pub fn new() -> Self {
+        Self { since: Instant::now(), pictures: 0, busy: Duration::ZERO, worst: Duration::ZERO, waited: Duration::ZERO, dropped: 0 }
+    }
+
+    /// Time spent in the decoder for one feed.
+    pub fn busy(&mut self, d: Duration) {
+        self.busy += d;
+        self.worst = self.worst.max(d);
+    }
+
+    pub fn picture(&mut self) {
+        self.pictures += 1;
+    }
+
+    /// A packet reached the decoder `age` after it arrived.
+    pub fn waited(&mut self, age: Duration) {
+        self.waited = self.waited.max(age);
+    }
+
+    /// A second has passed: time to publish.
+    pub fn due(&self) -> bool {
+        self.since.elapsed() >= Duration::from_secs(1)
+    }
+
+    /// The decoder measured its own time per picture (`total` over the pictures, `worst`):
+    /// use that instead of the time spent handing pictures to it.
+    pub fn decoder_time(&mut self, total: Duration, worst: Duration) {
+        self.busy = total;
+        self.worst = worst;
+    }
+
+    /// Publish if a second has passed.
+    pub fn publish(&mut self, fb: &Mutex<Framebuffer>, decoder: Decoder) {
+        let secs = self.since.elapsed().as_secs_f32();
+        if secs < 1.0 {
+            return;
+        }
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+        fb.lock().unwrap().stats = Stats {
+            decoder,
+            pictures_per_sec: self.pictures as f32 / secs,
+            decode_ms: if self.pictures > 0 { ms(self.busy) / self.pictures as f32 } else { 0.0 },
+            decode_ms_max: ms(self.worst),
+            behind_ms: ms(self.waited),
+            dropped: self.dropped,
+            at: Some(Instant::now()),
+        };
+        *self = Self { dropped: self.dropped, ..Self::new() };
+    }
 }
 
 /// Past this many changed areas, [`Framebuffer::dirty`] keeps one rectangle around them all.
@@ -672,6 +766,7 @@ fn read_loop(
     transfers: &filecopy::Transfers,
 ) -> Result<()> {
     let mut zrle = Zrle::new();
+    let mut meter = StatsMeter::new();
     loop {
         match rd_u8(stream)? {
             0 => {
@@ -680,6 +775,9 @@ fn read_loop(
                 for _ in 0..rects {
                     read_rect(stream, fb, &mut zrle)?;
                 }
+                meter.busy(zrle.take_time());
+                meter.picture();
+                meter.publish(fb, Decoder::Zrle);
                 let (w, h) = {
                     let f = fb.lock().unwrap();
                     f.wake();
@@ -824,15 +922,29 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
 /// ZRLE decoder (RFC 6143 §7.7.6). The zlib stream persists for the whole connection.
 pub struct Zrle {
     inflate: flate2::Decompress,
+    /// Time spent decoding since [`Zrle::take_time`] was last called.
+    time: Duration,
 }
 
 impl Zrle {
     pub fn new() -> Self {
-        Self { inflate: flate2::Decompress::new(true) }
+        Self { inflate: flate2::Decompress::new(true), time: Duration::ZERO }
     }
 
     /// Decode one rectangle to tightly packed BGRA (alpha 255).
     pub fn decode(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+        let t = Instant::now();
+        let r = self.decode_inner(compressed, w, h);
+        self.time += t.elapsed();
+        r
+    }
+
+    /// Decoding time since the last call.
+    pub fn take_time(&mut self) -> Duration {
+        std::mem::take(&mut self.time)
+    }
+
+    fn decode_inner(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
         if (w as u64) * (h as u64) > MAX_PIXELS {
             bail!("ZRLE rectangle too large");
         }
@@ -1414,6 +1526,30 @@ mod tests {
         assert!(f.put_raw(3, 3, 2, 2, &[0; 16]).is_err());
         assert!(f.copy_rect(0, 0, 3, 3, 2, 2).is_err());
         assert!(f.put_raw(0, 0, 4, 4, &vec![0; 64]).is_ok());
+    }
+
+    #[test]
+    fn stats_meter_publishes_once_a_second() {
+        let fb = Mutex::new(Framebuffer::default());
+        let mut m = StatsMeter::new();
+        let ms = Duration::from_millis;
+        for d in [10, 30] {
+            m.busy(ms(d));
+            m.picture();
+        }
+        m.waited(ms(120));
+        m.dropped += 1;
+        m.publish(&fb, Decoder::HevcGpu);
+        assert!(fb.lock().unwrap().stats.at.is_none(), "not before a second has passed");
+        m.since -= Duration::from_secs(2);
+        m.publish(&fb, Decoder::HevcGpu);
+        let s = fb.lock().unwrap().stats;
+        assert_eq!(s.decoder, Decoder::HevcGpu);
+        assert!((s.pictures_per_sec - 1.0).abs() < 0.05, "{}", s.pictures_per_sec);
+        assert!((s.decode_ms - 20.0).abs() < 0.01 && (s.decode_ms_max - 30.0).abs() < 0.01);
+        assert!((s.behind_ms - 120.0).abs() < 0.01 && s.dropped == 1 && s.at.is_some());
+        // The next second starts afresh, but the drop count is for the whole session.
+        assert_eq!((m.pictures, m.dropped), (0, 1));
     }
 
     #[test]

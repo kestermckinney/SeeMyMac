@@ -17,6 +17,12 @@ final class RemoteSession {
     private(set) var phase: Phase = .connecting("Starting…")
     /// The Mac's screen size in pixels; zero before the first picture.
     private(set) var size = CGSize.zero
+    /// How the picture is keeping up, refreshed once a second (for the stats overlay).
+    private(set) var stats = SmmStats()
+    /// Pictures the screen actually drew per second over the last second.
+    private(set) var shownPerSecond = 0.0
+    @ObservationIgnored private var statsAt = Date()
+
     /// The view drawing the picture; it is fed on each tick.
     @ObservationIgnored weak var renderer: ScreenRenderer?
     /// Keep the iPhone's clipboard text and the Mac's in step (the connection's setting).
@@ -47,6 +53,10 @@ final class RemoteSession {
             ? smm_hp_connect(host, UInt16(clamping: port), username, password)
             : smm_vnc_connect(host, UInt16(clamping: port), username, password)
         let link = CADisplayLink(target: DisplayLinkTarget { [weak self] in self?.tick() }, selector: #selector(DisplayLinkTarget.fire))
+        // As often as the screen refreshes (120 Hz with ProMotion; Info.plist's
+        // CADisableMinimumFrameDurationOnPhone lifts iPhone's 60 Hz cap): a new picture waits
+        // at most one refresh before it is drawn.
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -212,6 +222,12 @@ final class RemoteSession {
 
     private func tick() {
         guard let raw else { return }
+        let elapsed = Date().timeIntervalSince(statsAt)
+        if elapsed >= 1 {
+            statsAt = Date()
+            stats = smm_session_stats(raw)
+            shownPerSecond = Double(renderer?.takeDraws() ?? 0) / elapsed
+        }
         var ev = SmmEvent()
         while smm_session_poll_event(raw, &ev) {
             let text = ev.text.map { String(cString: $0) }

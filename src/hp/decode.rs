@@ -83,7 +83,7 @@ pub struct AvcDecoder {
     reset_pending: bool,
 }
 
-fn annexb(nal: &[u8]) -> Vec<u8> {
+pub(super) fn annexb(nal: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(nal.len() + 4);
     v.extend_from_slice(&[0, 0, 0, 1]);
     v.extend_from_slice(nal);
@@ -266,7 +266,7 @@ fn planes_to_bgra(y: &[u8], u: &[u8], v: &[u8], w: usize, h: usize, full_chroma:
 
 /// `SEEMYMAC_HP_DUMP=file` appends every decoded NAL (Annex B) for offline
 /// analysis, after the parameter sets `params` (written once per process).
-fn dump(pkt: &[u8], params: &[&[u8]]) {
+pub(super) fn dump(pkt: &[u8], params: &[&[u8]]) {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -599,12 +599,18 @@ pub enum VideoDecoder {
 }
 
 impl VideoDecoder {
-    /// `params`: SPS and PPS for H.264; VPS, SPS and PPS for HEVC. On iOS the GPU decodes
-    /// (VideoToolbox), falling back to software if it can't handle the stream.
+    /// `params`: SPS and PPS for H.264; VPS, SPS and PPS for HEVC.
+    ///
+    /// On iOS, HEVC is decoded on the GPU (VideoToolbox), falling back to software if it
+    /// can't follow the stream: software HEVC is slow (~200 ms per 5K picture per core).
+    /// H.264 is decoded in software: VideoToolbox rejected about one slice in five of a
+    /// Mac's H.264 stream (status -8969) that the software decoder took whole.
+    /// `SEEMYMAC_HP_VT_H264=1` tries VideoToolbox for H.264 anyway.
     pub fn new(codec: Codec, params: &[Vec<u8>]) -> Self {
         #[cfg(target_os = "ios")]
-        return Self::Vt(super::vt::VtDecoder::new(codec, params));
-        #[cfg(not(target_os = "ios"))]
+        if codec == Codec::Hevc || std::env::var_os("SEEMYMAC_HP_VT_H264").is_some() {
+            return Self::Vt(super::vt::VtDecoder::new(codec, params));
+        }
         Self::software(codec, params)
     }
 
@@ -622,6 +628,17 @@ impl VideoDecoder {
             Self::Hevc(_) => Codec::Hevc,
             #[cfg(target_os = "ios")]
             Self::Vt(d) => d.codec(),
+        }
+    }
+
+    /// What decodes the picture, for the stats overlay.
+    pub fn kind(&self) -> crate::rfb::Decoder {
+        use crate::rfb::Decoder;
+        match self {
+            Self::Avc(_) => Decoder::H264Software,
+            Self::Hevc(_) => Decoder::HevcSoftware,
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => if d.codec() == Codec::Avc { Decoder::H264Gpu } else { Decoder::HevcGpu },
         }
     }
 
@@ -666,9 +683,8 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.poll(bgra),
             Self::Hevc(d) => d.poll(bgra),
-            // VideoToolbox decodes synchronously: nothing is left in flight.
             #[cfg(target_os = "ios")]
-            Self::Vt(_) => Ok(None),
+            Self::Vt(d) => d.poll(),
         }
     }
 
@@ -677,7 +693,7 @@ impl VideoDecoder {
             Self::Avc(d) => d.finish(bgra),
             Self::Hevc(d) => d.finish(bgra),
             #[cfg(target_os = "ios")]
-            Self::Vt(_) => Ok(None),
+            Self::Vt(d) => d.finish(),
         }
     }
 
@@ -713,7 +729,18 @@ impl VideoDecoder {
             Self::Avc(d) => d.busy(),
             Self::Hevc(d) => d.in_flight > 0,
             #[cfg(target_os = "ios")]
-            Self::Vt(_) => false,
+            Self::Vt(d) => d.busy(),
+        }
+    }
+
+    /// VideoToolbox: pictures decoded since the last call, with the total and worst time
+    /// each took from handover to output (its decoding is asynchronous, so the time spent
+    /// handing pictures over says little). `None` for the software decoders.
+    pub fn take_latency(&mut self) -> Option<(u32, std::time::Duration, std::time::Duration)> {
+        match self {
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => Some(d.take_latency()),
+            _ => None,
         }
     }
 }

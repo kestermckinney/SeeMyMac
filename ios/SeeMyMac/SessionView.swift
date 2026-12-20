@@ -1,3 +1,4 @@
+import SeeMyMacCore
 import SwiftUI
 
 /// Connects to one Mac and shows its screen.
@@ -10,7 +11,14 @@ struct SessionView: View {
     /// Trackpad mode (a pointer moved like a laptop's) rather than touch mode; kept for
     /// every Mac and between launches.
     @AppStorage("trackpadMode") private var trackpad = false
+    /// The stats overlay: decoder, pictures per second, decode time, lag.
+    @AppStorage("showStats") private var showStats = false
     @State private var askingPassword = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    /// Landscape on a phone: the Mac's screen gets the whole display.
+    private var fullScreen: Bool { verticalSizeClass == .compact }
+    /// Full screen: the navigation bar was brought back with the floating button.
+    @State private var controlsShown = false
     @State private var password = ""
 
     var body: some View {
@@ -18,9 +26,29 @@ struct SessionView: View {
             Color.black.ignoresSafeArea()
             RemoteScreen(session: session, keyboardShown: $keyboardShown, trackpad: trackpad)
                 // Not the keyboard's area: the picture moves up above the on-screen keyboard.
-                .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
+                // Full screen it also goes under the (hidden) bars and past the safe areas.
+                .ignoresSafeArea(.container, edges: fullScreen ? .all : [.horizontal, .bottom])
             status
+            if showStats, case .connected = session.phase {
+                StatsOverlay(stats: session.stats, shown: session.shownPerSecond, size: session.size)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
         }
+        .overlay(alignment: .topTrailing) {
+            if fullScreen, !controlsShown {
+                Button("Show Controls", systemImage: "chevron.down.circle.fill") { controlsShown = true }
+                    .labelStyle(.iconOnly)
+                    .font(.title2)
+                    .foregroundStyle(.white.opacity(0.8), .black.opacity(0.4))
+                    .padding(8)
+            }
+        }
+        .toolbar(fullScreen && !controlsShown ? .hidden : .automatic, for: .navigationBar)
+        .statusBarHidden(fullScreen)
+        .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
+        .onChange(of: fullScreen) { controlsShown = false }
         .navigationTitle(connection.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
@@ -31,8 +59,13 @@ struct SessionView: View {
                         Label("Touch", systemImage: "hand.point.up.left").tag(false)
                         Label("Trackpad", systemImage: "cursorarrow").tag(true)
                     }
+                    Divider()
+                    Toggle("Show Stats", systemImage: "gauge.with.dots.needle.33percent", isOn: $showStats)
                 } label: {
-                    Label("Pointer Mode", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
+                    Label("Options", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
+                }
+                if fullScreen {
+                    Button("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") { controlsShown = false }
                 }
                 Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
                        systemImage: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") {
@@ -92,5 +125,43 @@ struct SessionView: View {
         session.shareClipboard = connection.shareClipboard
         session.connect(host: connection.host, port: connection.port, username: connection.username,
                         password: Keychain.get(connection.id) ?? "", highPerformance: connection.highPerformance)
+    }
+}
+
+/// How the picture is keeping up: what decodes it, how fast, and how far behind.
+struct StatsOverlay: View {
+    let stats: SmmStats
+    let shown: Double
+    let size: CGSize
+
+    private var decoder: String {
+        switch stats.decoder {
+        case Int32(SMM_DECODER_ZRLE): "VNC · ZRLE · CPU"
+        case Int32(SMM_DECODER_H264_SOFTWARE): "H.264 · software"
+        case Int32(SMM_DECODER_HEVC_SOFTWARE): "HEVC · software"
+        case Int32(SMM_DECODER_H264_GPU): "H.264 · GPU"
+        case Int32(SMM_DECODER_HEVC_GPU): "HEVC · GPU"
+        default: "—"
+        }
+    }
+
+    /// High Performance streams video over UDP; lag and dropped backlogs only apply there.
+    private var streamed: Bool { stats.decoder != Int32(SMM_DECODER_ZRLE) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(decoder).bold()
+            Text("\(Int(size.width))×\(Int(size.height))")
+            Text(String(format: "%.1f decoded/s · %.0f shown/s", stats.pictures_per_sec, shown))
+            Text(String(format: "decode %.1f ms (worst %.1f)", stats.decode_ms, stats.decode_ms_max))
+            if streamed {
+                Text(String(format: "behind %.0f ms · backlogs dropped %u", stats.behind_ms, stats.dropped))
+                    .foregroundStyle(stats.dropped > 0 || stats.behind_ms > 200 ? .orange : .white)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.white)
+        .padding(8)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
     }
 }

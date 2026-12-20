@@ -80,6 +80,27 @@ SmmFrameInfo smm_session_upload(const SmmSession *session, uint32_t width, uint3
 // there is none (no new picture, or it was decoded in software: use smm_session_upload then).
 void *smm_session_copy_hardware_frame(const SmmSession *session, uint64_t since_version, SmmFrameInfo *info);
 
+enum {
+    SMM_DECODER_NONE = 0,
+    SMM_DECODER_ZRLE = 1,           // VNC, on the CPU
+    SMM_DECODER_H264_SOFTWARE = 2,
+    SMM_DECODER_HEVC_SOFTWARE = 3,
+    SMM_DECODER_H264_GPU = 4,       // VideoToolbox
+    SMM_DECODER_HEVC_GPU = 5,
+};
+
+typedef struct {
+    int32_t decoder;          // SMM_DECODER_*
+    float pictures_per_sec;
+    float decode_ms;          // time inside the decoder per picture
+    float decode_ms_max;
+    float behind_ms;          // how long the oldest packet waited for the decoder (High Performance)
+    uint32_t dropped;         // times the video fell over 1 s behind and its backlog was dropped
+} SmmStats;
+
+// How the picture kept up over the last second or so; older than 2.5 s counts as idle.
+SmmStats smm_session_stats(const SmmSession *session);
+
 // buttons: bit 0 left, 1 middle, 2 right, 3/4 scroll up/down, 5/6 scroll left/right.
 void smm_session_pointer(const SmmSession *session, uint16_t x, uint16_t y, uint8_t buttons);
 void smm_session_key(const SmmSession *session, uint32_t keysym, bool down);

@@ -554,6 +554,8 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
     // Throughput stats, logged every few seconds at debug level.
     let mut stats_at = Instant::now();
     let (mut n_pkts, mut n_pics, mut max_age, mut decoding) = (0u32, 0u32, Duration::ZERO, Duration::ZERO);
+    // The same, each second, for the app's stats overlay.
+    let mut meter = crate::rfb::StatsMeter::new();
 
     for u in &first_units {
         if let Ok(Some(p)) = dec.feed_au(u, &mut bgra) {
@@ -584,10 +586,17 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
             stats_at = Instant::now();
             (n_pkts, n_pics, max_age, decoding) = (0, 0, Duration::ZERO, Duration::ZERO);
         }
+        if meter.due() {
+            if let Some((_, total, worst)) = dec.take_latency() {
+                meter.decoder_time(total, worst);
+            }
+            meter.publish(&ctx.fb, dec.kind());
+        }
         // Pictures decode on worker threads; collect finished ones promptly.
         match dec.poll(&mut bgra) {
             Ok(Some(p)) => {
                 n_pics += 1;
+                meter.picture();
                 if let Some(t) = frozen.take() {
                     log::info!("HP: picture resumed after {} ms", t.elapsed().as_millis());
                 }
@@ -607,7 +616,9 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                 let age = at.elapsed();
                 n_pkts += 1;
                 max_age = max_age.max(age);
+                meter.waited(age);
                 if age > MAX_PACKET_AGE {
+                    meter.dropped += 1;
                     let mut dropped = 1;
                     while packets.try_recv().is_ok() {
                         dropped += 1;
@@ -693,9 +704,11 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                         let t = Instant::now();
                         let fed = dec.feed_au(&nals, &mut bgra);
                         decoding += t.elapsed();
+                        meter.busy(t.elapsed());
                         match fed {
                             Ok(Some(p)) => {
                                 n_pics += 1;
+                                meter.picture();
                                 if let Some(t) = frozen.take() {
                                     log::info!("HP: picture resumed after {} ms", t.elapsed().as_millis());
                                 }

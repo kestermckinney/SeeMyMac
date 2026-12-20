@@ -33,6 +33,7 @@ targets:
         CFBundleDisplayName: SeeMyMac
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
+        CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -43,6 +44,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.kestermckinney.SeeMyMac
+        # Paul McKinney's team (as packaging/macos/build_app.sh); Xcode manages the
+        # development certificate and provisioning profile for running on an iPhone.
+        DEVELOPMENT_TEAM: 2PY624KHXH
+        CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: false
         # The Rust core is built for Apple-silicon simulators only (build-core.sh).
