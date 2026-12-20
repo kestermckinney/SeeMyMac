@@ -36,14 +36,16 @@ final class RemoteSession {
         disconnect()
     }
 
-    func connect(host: String, port: Int, username: String, password: String) {
+    func connect(host: String, port: Int, username: String, password: String, highPerformance: Bool) {
         disconnect()
         clipSynced = nil
         phase = .connecting("Starting…")
         size = .zero
         lastPointer = nil
         renderer?.reset()
-        raw = smm_vnc_connect(host, UInt16(clamping: port), username, password)
+        raw = highPerformance
+            ? smm_hp_connect(host, UInt16(clamping: port), username, password)
+            : smm_vnc_connect(host, UInt16(clamping: port), username, password)
         let link = CADisplayLink(target: DisplayLinkTarget { [weak self] in self?.tick() }, selector: #selector(DisplayLinkTarget.fire))
         link.add(to: .main, forMode: .common)
         self.link = link

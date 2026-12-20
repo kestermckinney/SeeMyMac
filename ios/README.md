@@ -64,6 +64,20 @@ Test the C interface with `cargo test -p seemymac_ffi`.
   grants on request. The Tailscale search isn't available either (there's no Tailscale
   command-line tool on iOS).
 
+- Apple High Performance (per Mac, the default for new ones; needs macOS 14+ on Apple
+  silicon). The protocol is the shared Rust code in hp/. On iOS its video is decoded by
+  VideoToolbox (`src/hp/vt.rs`) into BGRA `CVPixelBuffer`s that never leave the GPU: the
+  renderer wraps each one as a Metal texture and blits it into its mipmapped texture. If
+  VideoToolbox can't decode the stream, the built-in software decoders take over. Not yet:
+  audio, virtual displays, file copy.
+
+  The VideoToolbox tests run inside the simulator:
+
+  ```sh
+  CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn <simulator id>" \
+    cargo test --no-default-features --lib --target aarch64-apple-ios-sim hp::vt
+  ```
+
 ## Next
 
-- Apple High Performance (hp/) with VideoToolbox decode, then RDP
+- High Performance audio (AudioToolbox, as on macOS), then RDP

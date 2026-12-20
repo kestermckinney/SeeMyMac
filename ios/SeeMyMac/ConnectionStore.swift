@@ -11,6 +11,8 @@ struct Connection: Codable, Identifiable, Hashable {
     var username = ""
     /// Keep this iPhone's clipboard text and the Mac's in step.
     var shareClipboard = true
+    /// Apple High Performance (macOS 14+ on Apple silicon) rather than standard VNC.
+    var highPerformance = true
 
     var title: String { name.isEmpty ? host : name }
 }
@@ -26,6 +28,8 @@ extension Connection {
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? d.port
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? d.username
         shareClipboard = try c.decodeIfPresent(Bool.self, forKey: .shareClipboard) ?? d.shareClipboard
+        // Saved before High Performance existed: they connected with VNC, so keep that.
+        highPerformance = try c.decodeIfPresent(Bool.self, forKey: .highPerformance) ?? false
     }
 }
 

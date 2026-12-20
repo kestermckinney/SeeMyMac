@@ -33,12 +33,23 @@ use rust_h264::nal::{parse_annex_b, NalUnit};
 const CABAC_TAIL_PAD: usize = 64;
 
 pub struct Picture {
-    /// Size of the converted picture in `bgra`.
+    /// Size of the converted picture in `bgra` (or of `hardware`).
     pub width: u32,
     pub height: u32,
     /// The decoded picture is `scale` times larger in each direction (see [`HALVE_ABOVE`]).
     pub scale: u32,
+    /// Decoded on the GPU (VideoToolbox, iOS): the picture itself, with `bgra` left alone.
+    pub hardware: Option<HardwareFrame>,
 }
+
+/// A picture decoded on the GPU: a BGRA `CVPixelBuffer` on iOS.
+#[cfg(target_os = "ios")]
+pub type HardwareFrame = super::vt::PixelBuffer;
+
+/// A picture decoded on the GPU; there are none on this platform.
+#[cfg(not(target_os = "ios"))]
+#[derive(Debug, Clone)]
+pub enum HardwareFrame {}
 
 /// Pictures wider than this (5K and 6K screens) are halved while converting to
 /// BGRA. The window shows them scaled down anyway, and a 59 MB 5K frame would cost
@@ -227,7 +238,7 @@ impl AvcDecoder {
 
 fn to_bgra(f: &Frame, bgra: &mut Vec<u8>) -> Picture {
     planes_to_bgra(&f.y, &f.u, &f.v, f.width as usize, f.height as usize, false, bgra);
-    Picture { width: f.width, height: f.height, scale: 1 }
+    Picture { width: f.width, height: f.height, scale: 1, hardware: None }
 }
 
 /// Convert planar YUV (4:2:0, or 4:4:4 when `full_chroma`) into `bgra`, in
@@ -565,9 +576,9 @@ fn hevc_to_bgra(f: &rust_h265::Frame, bgra: &mut Vec<u8>) -> Picture {
         }
     }
     if half {
-        Picture { width: f.width / 2, height: f.height / 2, scale: 2 }
+        Picture { width: f.width / 2, height: f.height / 2, scale: 2, hardware: None }
     } else {
-        Picture { width: f.width, height: f.height, scale: 1 }
+        Picture { width: f.width, height: f.height, scale: 1, hardware: None }
     }
 }
 
@@ -582,14 +593,26 @@ pub enum Codec {
 pub enum VideoDecoder {
     Avc(AvcDecoder),
     Hevc(HevcDecoder),
+    /// VideoToolbox (iOS), for either codec.
+    #[cfg(target_os = "ios")]
+    Vt(super::vt::VtDecoder),
 }
 
 impl VideoDecoder {
-    /// `params`: SPS and PPS for H.264; VPS, SPS and PPS for HEVC.
+    /// `params`: SPS and PPS for H.264; VPS, SPS and PPS for HEVC. On iOS the GPU decodes
+    /// (VideoToolbox), falling back to software if it can't handle the stream.
     pub fn new(codec: Codec, params: &[Vec<u8>]) -> Self {
+        #[cfg(target_os = "ios")]
+        return Self::Vt(super::vt::VtDecoder::new(codec, params));
+        #[cfg(not(target_os = "ios"))]
+        Self::software(codec, params)
+    }
+
+    /// One of the built-in software decoders.
+    pub fn software(codec: Codec, params: &[Vec<u8>]) -> Self {
         match codec {
             Codec::Avc => Self::Avc(AvcDecoder::new(params[0].clone(), params[1].clone())),
-            Codec::Hevc => Self::Hevc(HevcDecoder::new(params)),
+            Codec::Hevc => Self::Hevc(HevcDecoder::new(&params.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>())),
         }
     }
 
@@ -597,6 +620,28 @@ impl VideoDecoder {
         match self {
             Self::Avc(_) => Codec::Avc,
             Self::Hevc(_) => Codec::Hevc,
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => d.codec(),
+        }
+    }
+
+    /// H.264: the current SPS (empty for HEVC).
+    pub fn sps(&self) -> &[u8] {
+        match self {
+            Self::Avc(d) => d.sps(),
+            Self::Hevc(_) => &[],
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => if d.codec() == Codec::Avc { d.sps() } else { &[] },
+        }
+    }
+
+    /// H.264: new parameter sets from an avcC config packet.
+    pub fn set_avc_params(&mut self, sps: Vec<u8>, pps: Vec<u8>) {
+        match self {
+            Self::Avc(d) => d.set_params(sps, pps),
+            Self::Hevc(_) => {}
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => d.set_params(sps, pps),
         }
     }
 
@@ -604,6 +649,16 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.feed_au(nals, bgra),
             Self::Hevc(d) => d.feed_au(nals, bgra),
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => {
+                let r = d.feed_au(nals);
+                if d.unsupported() {
+                    log::warn!("HP: VideoToolbox can't decode this {:?} stream ({}); decoding in software", d.codec(), r.as_ref().err().map_or(String::new(), |e| format!("{e:#}")));
+                    *self = Self::software(d.codec(), &d.params());
+                    return self.feed_au(nals, bgra);
+                }
+                r
+            }
         }
     }
 
@@ -611,6 +666,9 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.poll(bgra),
             Self::Hevc(d) => d.poll(bgra),
+            // VideoToolbox decodes synchronously: nothing is left in flight.
+            #[cfg(target_os = "ios")]
+            Self::Vt(_) => Ok(None),
         }
     }
 
@@ -618,6 +676,8 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.finish(bgra),
             Self::Hevc(d) => d.finish(bgra),
+            #[cfg(target_os = "ios")]
+            Self::Vt(_) => Ok(None),
         }
     }
 
@@ -625,6 +685,8 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.restart(),
             Self::Hevc(d) => d.restart(),
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => d.restart(),
         }
     }
 
@@ -632,6 +694,8 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.mark_broken(),
             Self::Hevc(d) => d.mark_broken(),
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => d.mark_broken(),
         }
     }
 
@@ -639,6 +703,8 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.waiting_for_keyframe(),
             Self::Hevc(d) => d.await_key,
+            #[cfg(target_os = "ios")]
+            Self::Vt(d) => d.waiting_for_keyframe(),
         }
     }
 
@@ -646,6 +712,8 @@ impl VideoDecoder {
         match self {
             Self::Avc(d) => d.busy(),
             Self::Hevc(d) => d.in_flight > 0,
+            #[cfg(target_os = "ios")]
+            Self::Vt(_) => false,
         }
     }
 }
@@ -756,7 +824,8 @@ mod tests {
         let clip = include_bytes!("testdata/selftest444.h265");
         let nals = split_annex_b(clip);
         assert!(nals.iter().any(|n| hevc_is_keyframe(n)));
-        let mut d = VideoDecoder::new(Codec::Hevc, &[]);
+        // The software path, which converts to BGRA (iOS decodes on the GPU by default).
+        let mut d = VideoDecoder::software(Codec::Hevc, &[]);
         let (mut bgra, mut au, mut pics) = (vec![], vec![], 0);
         for n in nals {
             let vcl = hevc_type(&n) <= 31;

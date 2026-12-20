@@ -107,6 +107,26 @@ pub extern "C" fn smm_vnc_connect(host: *const c_char, port: u16, username: *con
     Box::into_raw(Box::new(SmmSession { handle }))
 }
 
+/// Start an Apple High Performance connection (macOS 14 or later on Apple silicon) on a
+/// background thread. It streams the Mac's own screen; on iOS the video is decoded on the
+/// GPU (see [`smm_session_copy_hardware_frame`]). Free with [`smm_session_free`].
+#[no_mangle]
+pub extern "C" fn smm_hp_connect(host: *const c_char, port: u16, username: *const c_char, password: *const c_char) -> *mut SmmSession {
+    let cfg = see_my_mac::hp::Config {
+        host: text(host),
+        port,
+        username: text(username),
+        password: text(password),
+        // Only used for a virtual display, which the iPhone doesn't ask for.
+        width: 0,
+        height: 0,
+        virtual_display: false,
+        virtual_displays: 1,
+        demo: false,
+    };
+    Box::into_raw(Box::new(SmmSession { handle: see_my_mac::hp::connect(cfg) }))
+}
+
 /// Close the connection and release the session.
 #[no_mangle]
 pub extern "C" fn smm_session_free(s: *mut SmmSession) {
@@ -218,6 +238,28 @@ pub extern "C" fn smm_session_upload(
         unsafe { sink(ctx, SmmRect { x, y, width: w, height: h }, f.bgra.as_ptr().add(at), stride) };
     }
     info
+}
+
+/// The picture decoded on the GPU, when it is newer than `since_version`: a retained BGRA
+/// `CVPixelBufferRef` (Metal-compatible) that the caller releases, with its size and
+/// version in `info` (may be null). Null when there is none (no new picture, or the picture
+/// was decoded in software: use [`smm_session_upload`] then).
+#[no_mangle]
+pub extern "C" fn smm_session_copy_hardware_frame(s: *const SmmSession, since_version: u64, info: *mut SmmFrameInfo) -> *mut c_void {
+    let Some(s) = session(s) else { return ptr::null_mut() };
+    let f = s.handle.fb.lock().unwrap();
+    if f.version == since_version {
+        return ptr::null_mut();
+    }
+    #[cfg(target_os = "ios")]
+    if let Some(frame) = &f.hardware {
+        if let Some(i) = unsafe { info.as_mut() } {
+            *i = SmmFrameInfo { width: f.width, height: f.height, version: f.version };
+        }
+        return frame.clone().into_raw();
+    }
+    let _ = info;
+    ptr::null_mut()
 }
 
 /// Move the pointer to (x, y) in remote pixels with `buttons` held

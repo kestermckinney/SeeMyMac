@@ -11,6 +11,7 @@
 //! * [`crypto`]: enc1103 control-channel records and SRTP/SRTCP.
 //! * [`offers`]: the AVConference media offer and answer.
 //! * [`rtp`] / [`decode`]: depacketization, loss repair and H.264 decoding (`rust_h264`).
+//! * `vt` (iOS): hardware decoding with VideoToolbox, pictures left on the GPU.
 //! * `session`: the running connection's threads.
 
 pub mod audio;
@@ -24,6 +25,8 @@ pub mod net;
 pub mod offers;
 pub mod rtp;
 mod session;
+#[cfg(target_os = "ios")]
+pub mod vt;
 
 use crate::rfb::{Closer, Event, Framebuffer, Handle, Input, RemoteDisplay, Screen};
 use std::sync::atomic::{AtomicBool, Ordering};

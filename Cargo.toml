@@ -158,7 +158,8 @@ rust_h264 = { path = "vendor/rust_h264" }
 # (see vendor/gpui_platform_linux/PATCHED.md).
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
-[dev-dependencies]
+# Not on iOS: gpui has no iOS backend, and the iOS tests (hp::vt, run in the simulator) don't use it.
+[target.'cfg(not(target_os = "ios"))'.dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
 
 [[bin]]

@@ -104,6 +104,16 @@ struct EditConnectionView: View {
                     TextField("Port", value: $connection.port, format: .number.grouping(.never))
                         .keyboardType(.numberPad)
                 }
+                Section {
+                    Picker("Connection", selection: $connection.highPerformance) {
+                        Text("High Performance").tag(true)
+                        Text("Standard (VNC)").tag(false)
+                    }
+                } footer: {
+                    Text(connection.highPerformance
+                         ? "Smooth video, decoded by this iPhone's GPU. Needs macOS 14 or later on a Mac with Apple silicon."
+                         : "Works with any Mac, and with other VNC servers.")
+                }
                 Section("macOS account") {
                     TextField("User name", text: $connection.username)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()

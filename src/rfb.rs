@@ -85,6 +85,9 @@ pub struct Framebuffer {
     /// VNC decoder records them; a UI must treat a new `version` with nothing recorded as a
     /// change to the whole picture.
     pub dirty: Option<Vec<Screen>>,
+    /// Apple High Performance on iOS: the picture decoded on the GPU (VideoToolbox), in
+    /// place of `bgra`, which stays empty.
+    pub hardware: Option<crate::hp::decode::HardwareFrame>,
 }
 
 /// Past this many changed areas, [`Framebuffer::dirty`] keeps one rectangle around them all.

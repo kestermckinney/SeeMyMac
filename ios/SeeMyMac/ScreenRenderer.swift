@@ -1,3 +1,4 @@
+import CoreVideo
 import MetalKit
 import SeeMyMacCore
 
@@ -15,6 +16,13 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     private var version: UInt64 = 0
     /// The texture changed since its smaller mipmap levels were made.
     private var mipsStale = false
+    /// Apple High Performance: wraps the GPU-decoded pictures as Metal textures.
+    private var textureCache: CVMetalTextureCache?
+    /// The newest GPU-decoded picture, copied into `texture` (by the GPU) at the next draw.
+    private var pendingFrame: HardwareFrame?
+    /// This session's pictures come decoded on the GPU, so the CPU upload path is skipped
+    /// (it would only mark a newer GPU picture as seen without drawing it).
+    private var onGPU = false
 
     /// Where the picture lies in the view, in points. Set by the scroll view as it zooms
     /// and scrolls.
@@ -67,6 +75,8 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     /// Forget the picture: a new connection starts from nothing.
     func reset() {
         texture = nil
+        pendingFrame = nil
+        onGPU = false
         version = 0
         view.setNeedsDisplay()
     }
@@ -74,6 +84,16 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     /// Copy in what changed in the session's picture. Returns the picture's size (zero
     /// before the first one).
     func update(from session: OpaquePointer) -> CGSize {
+        // Decoded on the GPU (Apple High Performance): no CPU copy at all.
+        var frameInfo = SmmFrameInfo()
+        if let raw = smm_session_copy_hardware_frame(session, version, &frameInfo) {
+            let buffer = Unmanaged<CVPixelBuffer>.fromOpaque(raw).takeRetainedValue()
+            onGPU = true
+            return show(buffer, version: frameInfo.version)
+        }
+        if onGPU {
+            return CGSize(width: texture?.width ?? 0, height: texture?.height ?? 0)
+        }
         var info = smm_session_frame_info(session)
         // Twice at most: the size can change between asking for it and uploading.
         for _ in 0..<2 {
@@ -103,6 +123,30 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
             info = got
         }
         return CGSize(width: texture?.width ?? 0, height: texture?.height ?? 0)
+    }
+
+    /// Take a GPU-decoded picture: wrap it as a texture for the next draw to copy in.
+    private func show(_ buffer: CVPixelBuffer, version newVersion: UInt64) -> CGSize {
+        let (w, h) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
+        if textureCache == nil, let device = view.device {
+            CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
+        }
+        var wrapped: CVMetalTexture?
+        guard let cache = textureCache,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .bgra8Unorm, w, h, 0, &wrapped) == kCVReturnSuccess,
+              let wrapped, let source = CVMetalTextureGetTexture(wrapped) else {
+            Log.screen.error("Could not use a \(w)x\(h) decoded picture as a texture")
+            return CGSize(width: texture?.width ?? 0, height: texture?.height ?? 0)
+        }
+        if texture?.width != w || texture?.height != h {
+            texture = makeTexture(width: w, height: h)
+        }
+        if version == 0 { Log.screen.info("First picture (decoded on the GPU): \(w)x\(h), version \(newVersion)") }
+        // An older picture still waiting is simply replaced: only the newest is shown.
+        pendingFrame = HardwareFrame(wrapped: wrapped, texture: source, buffer: buffer)
+        version = newVersion
+        view.setNeedsDisplay()
+        return CGSize(width: w, height: h)
     }
 
     private func copy(_ r: SmmRect, _ pixels: UnsafePointer<UInt8>, _ bytesPerRow: Int) {
@@ -164,6 +208,19 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     private func render() {
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let commands = queue.makeCommandBuffer() else { return }
+        if let frame = pendingFrame, let texture, frame.texture.width == texture.width, frame.texture.height == texture.height,
+           let blit = commands.makeBlitCommandEncoder() {
+            // GPU to GPU: the decoded picture into the mipmapped texture.
+            blit.copy(from: frame.texture, sourceSlice: 0, sourceLevel: 0,
+                      sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                      sourceSize: MTLSize(width: texture.width, height: texture.height, depth: 1),
+                      to: texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.endEncoding()
+            pendingFrame = nil
+            mipsStale = true
+            // The decoder may reuse the picture's memory once released: keep it until the copy is done.
+            commands.addCompletedHandler { _ in _ = frame }
+        }
         if let texture, mipsStale, texture.mipmapLevelCount > 1, let blit = commands.makeBlitCommandEncoder() {
             blit.generateMipmaps(for: texture)
             blit.endEncoding()
@@ -184,5 +241,18 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         encoder.endEncoding()
         commands.present(drawable)
         commands.commit()
+    }
+}
+
+/// A GPU-decoded picture and the texture wrapping it, kept alive until the GPU has copied it.
+private final class HardwareFrame: @unchecked Sendable {
+    let wrapped: CVMetalTexture
+    let texture: MTLTexture
+    let buffer: CVPixelBuffer
+
+    init(wrapped: CVMetalTexture, texture: MTLTexture, buffer: CVPixelBuffer) {
+        self.wrapped = wrapped
+        self.texture = texture
+        self.buffer = buffer
     }
 }

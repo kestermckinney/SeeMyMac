@@ -91,6 +91,6 @@ struct SessionView: View {
         keyboardShown = false
         session.shareClipboard = connection.shareClipboard
         session.connect(host: connection.host, port: connection.port, username: connection.username,
-                        password: Keychain.get(connection.id) ?? "")
+                        password: Keychain.get(connection.id) ?? "", highPerformance: connection.highPerformance)
     }
 }

@@ -46,6 +46,9 @@ typedef void (*SmmLogSink)(int32_t level, const char *target, const char *messag
 void smm_init_logging(SmmLogSink sink, bool debug);
 
 SmmSession *smm_vnc_connect(const char *host, uint16_t port, const char *username, const char *password);
+// Apple High Performance (macOS 14+ on Apple silicon): the Mac's own screen, decoded on the
+// GPU on iOS (see smm_session_copy_hardware_frame).
+SmmSession *smm_hp_connect(const char *host, uint16_t port, const char *username, const char *password);
 void smm_session_close(const SmmSession *session);
 void smm_session_free(SmmSession *session);
 
@@ -71,6 +74,11 @@ SmmFrameInfo smm_session_frame_info(const SmmSession *session);
 // everything = true.
 SmmFrameInfo smm_session_upload(const SmmSession *session, uint32_t width, uint32_t height, uint64_t since_version,
                                 bool everything, SmmRectSink sink, void *ctx);
+
+// The picture decoded on the GPU, if newer than since_version: a retained BGRA, Metal-compatible
+// CVPixelBufferRef the caller releases; `info` (may be null) gets its size and version. NULL when
+// there is none (no new picture, or it was decoded in software: use smm_session_upload then).
+void *smm_session_copy_hardware_frame(const SmmSession *session, uint64_t since_version, SmmFrameInfo *info);
 
 // buttons: bit 0 left, 1 middle, 2 right, 3/4 scroll up/down, 5/6 scroll left/right.
 void smm_session_pointer(const SmmSession *session, uint16_t x, uint16_t y, uint8_t buttons);
