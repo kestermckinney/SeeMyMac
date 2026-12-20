@@ -41,6 +41,7 @@ final class RemoteSession {
         clipSynced = nil
         phase = .connecting("Starting…")
         size = .zero
+        lastPointer = nil
         renderer?.reset()
         raw = smm_vnc_connect(host, UInt16(clamping: port), username, password)
         let link = CADisplayLink(target: DisplayLinkTarget { [weak self] in self?.tick() }, selector: #selector(DisplayLinkTarget.fire))
@@ -190,11 +191,18 @@ final class RemoteSession {
         Log.screen.info("Took the Mac's clipboard (\(text.count) characters)")
     }
 
+    /// Where the pointer was last sent, in remote pixels (the middle of the screen before then).
+    var pointerAt: CGPoint {
+        lastPointer ?? CGPoint(x: size.width / 2, y: size.height / 2)
+    }
+    @ObservationIgnored private var lastPointer: CGPoint?
+
     private func pointer(_ p: CGPoint, buttons: UInt8) {
         let s = size
         guard s.width > 0 else { return }
         let x = UInt16(clamping: Int(min(max(p.x, 0), s.width - 1)))
         let y = UInt16(clamping: Int(min(max(p.y, 0), s.height - 1)))
+        lastPointer = CGPoint(x: Int(x), y: Int(y))
         smm_session_pointer(raw, x, y, buttons)
     }
 

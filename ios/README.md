@@ -38,6 +38,10 @@ Test the C interface with `cargo test -p seemymac_ffi`.
   shader is compiled at launch, so building needs no Metal toolchain download.
 - Touch input: tap to click, two-finger tap to right-click, touch and hold then drag to drag,
   two-finger drag to scroll
+- Trackpad mode (the pointer button in the toolbar; remembered between launches). One finger
+  moves a pointer drawn over the picture, faster for quick swipes, and taps click where the
+  pointer is. Two-finger tap right-clicks, touch and hold then drag drags, and two-finger
+  drag scrolls. A zoomed-in picture scrolls to keep the pointer in view.
 - On-screen keyboard typing, with a bar above it holding ⌃ ⌥ ⇧ ⌘ (tap to hold one for the
   next key or click, Command-click included), Esc, Tab, the arrows, forward delete,
   Home/End, Page Up/Down and F1–F12
@@ -62,5 +66,4 @@ Test the C interface with `cargo test -p seemymac_ffi`.
 
 ## Next
 
-- Trackpad-style pointer mode
 - Apple High Performance (hp/) with VideoToolbox decode, then RDP

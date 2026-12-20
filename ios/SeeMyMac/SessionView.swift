@@ -7,13 +7,16 @@ struct SessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var session = RemoteSession()
     @State private var keyboardShown = false
+    /// Trackpad mode (a pointer moved like a laptop's) rather than touch mode; kept for
+    /// every Mac and between launches.
+    @AppStorage("trackpadMode") private var trackpad = false
     @State private var askingPassword = false
     @State private var password = ""
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            RemoteScreen(session: session, keyboardShown: $keyboardShown)
+            RemoteScreen(session: session, keyboardShown: $keyboardShown, trackpad: trackpad)
                 // Not the keyboard's area: the picture moves up above the on-screen keyboard.
                 .ignoresSafeArea(.container, edges: [.horizontal, .bottom])
             status
@@ -23,6 +26,14 @@ struct SessionView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             if case .connected = session.phase {
+                Menu {
+                    Picker("Pointer", selection: $trackpad) {
+                        Label("Touch", systemImage: "hand.point.up.left").tag(false)
+                        Label("Trackpad", systemImage: "cursorarrow").tag(true)
+                    }
+                } label: {
+                    Label("Pointer Mode", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
+                }
                 Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
                        systemImage: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") {
                     keyboardShown.toggle()

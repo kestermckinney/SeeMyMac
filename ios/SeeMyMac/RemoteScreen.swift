@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// The Mac's screen, zoomable, with touch turned into mouse input:
+/// The Mac's screen, zoomable, with touch turned into mouse input. In touch mode the
+/// pointer goes where the finger is:
 ///
 /// - tap: left click (two quick taps double-click)
 /// - two-finger tap: right click
@@ -9,11 +10,20 @@ import UIKit
 /// - two-finger drag: scroll wheel
 /// - one-finger drag: move around the zoomed picture; pinch: zoom
 ///
+/// In trackpad mode the screen is a trackpad for a pointer drawn over the picture:
+///
+/// - one-finger drag: move the pointer (further for quick swipes)
+/// - tap: left click at the pointer; two-finger tap: right click
+/// - touch and hold, then drag: drag with the left button down
+/// - two-finger drag: scroll wheel at the pointer
+/// - pinch: zoom; a zoomed picture scrolls to keep the pointer in view
+///
 /// A hardware keyboard types on the Mac whenever the screen is showing. The keyboard
 /// button brings up the on-screen keyboard with the modifier bar above it.
 struct RemoteScreen: UIViewRepresentable {
     let session: RemoteSession
     @Binding var keyboardShown: Bool
+    var trackpad = false
 
     func makeUIView(context: Context) -> RemoteScreenView {
         RemoteScreenView(session: session)
@@ -22,6 +32,7 @@ struct RemoteScreen: UIViewRepresentable {
     func updateUIView(_ view: RemoteScreenView, context: Context) {
         view.scroll.show(size: session.size)
         view.scroll.setKeyboard(keyboardShown)
+        view.scroll.trackpad = trackpad
     }
 }
 
@@ -74,6 +85,18 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
     /// Points of two-finger travel per wheel notch.
     private let notch: CGFloat = 12
 
+    /// Trackpad mode: one finger moves a pointer instead of touching where it means.
+    var trackpad = false {
+        didSet { if trackpad != oldValue { applyMode() } }
+    }
+    /// Trackpad mode: the pointer in remote pixels, kept fractional so slow moves add up.
+    private var pointer = CGPoint.zero
+    private let cursor = CursorView()
+    private var touchGestures: [UIGestureRecognizer] = []
+    private var trackpadGestures: [UIGestureRecognizer] = []
+    /// Trackpad mode: the finger's last place during touch-and-hold drags.
+    private var holdLast = CGPoint.zero
+
     init(session: RemoteSession) {
         self.session = session
         hardware = HardwareKeys(session: session)
@@ -95,12 +118,37 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
         rightTap.numberOfTouchesRequired = 2
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(held))
         hold.minimumPressDuration = 0.35
+        touchGestures = [tap, rightTap, hold]
+        for g in touchGestures { screen.addGestureRecognizer(g) }
+        screen.isUserInteractionEnabled = true
+
+        // On the whole view: trackpad gestures work outside the picture too.
+        let padTap = UITapGestureRecognizer(target: self, action: #selector(padTapped))
+        let padRightTap = UITapGestureRecognizer(target: self, action: #selector(padRightTapped))
+        padRightTap.numberOfTouchesRequired = 2
+        let padMove = UIPanGestureRecognizer(target: self, action: #selector(padMoved))
+        padMove.maximumNumberOfTouches = 1
+        let padHold = UILongPressGestureRecognizer(target: self, action: #selector(padHeld))
+        padHold.minimumPressDuration = 0.35
+        trackpadGestures = [padTap, padRightTap, padMove, padHold]
         let wheel = UIPanGestureRecognizer(target: self, action: #selector(wheeled))
         wheel.minimumNumberOfTouches = 2
         wheel.maximumNumberOfTouches = 2
         wheel.delegate = self
-        for g in [tap, rightTap, hold, wheel] { screen.addGestureRecognizer(g) }
-        screen.isUserInteractionEnabled = true
+        for g in trackpadGestures + [wheel] { addGestureRecognizer(g) }
+
+        cursor.isHidden = true
+        addSubview(cursor)
+        applyMode()
+    }
+
+    private func applyMode() {
+        for g in touchGestures { g.isEnabled = !trackpad }
+        for g in trackpadGestures { g.isEnabled = trackpad }
+        // One finger moves the pointer, so it can't also pan the picture.
+        panGestureRecognizer.isEnabled = !trackpad
+        if trackpad { pointer = session.pointerAt }
+        placeCursor()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -118,6 +166,8 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
             screen.frame = CGRect(origin: .zero, size: size)
             contentSize = size
             fitZoom()
+            pointer = session.pointerAt
+            placeCursor()
             viewportChanged?()
             Log.screen.info("Picture \(Int(size.width))x\(Int(size.height)) in a \(Int(self.bounds.width))x\(Int(self.bounds.height)) view at zoom \(self.zoomScale)")
         }
@@ -202,6 +252,7 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { screen }
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         center()
+        placeCursor()
         viewportChanged?()
     }
 
@@ -237,9 +288,107 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
         let dy = g.translation(in: self).y
         g.setTranslation(.zero, in: self)
         scrollCarry += dy
-        let p = g.location(in: screen)
+        let p = trackpad ? pointer : g.location(in: screen)
         // Natural scrolling: fingers moving down show what is above.
         while scrollCarry >= notch { session.scroll(up: true, at: p); scrollCarry -= notch }
         while scrollCarry <= -notch { session.scroll(up: false, at: p); scrollCarry += notch }
     }
+
+    // MARK: Trackpad mode
+
+    @objc private func padTapped(_ g: UITapGestureRecognizer) {
+        session.click(RemoteSession.Button.left, at: pointer)
+    }
+
+    @objc private func padRightTapped(_ g: UITapGestureRecognizer) {
+        session.click(RemoteSession.Button.right, at: pointer)
+    }
+
+    @objc private func padMoved(_ g: UIPanGestureRecognizer) {
+        guard g.state == .began || g.state == .changed else { return }
+        let t = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        let v = g.velocity(in: self)
+        // Slow moves keep the pointer under the finger's travel on screen; quick swipes go
+        // up to 2.5 times as far, so the pointer crosses the screen in one stroke.
+        movePointer(by: t, gain: min(1 + hypot(v.x, v.y) / 1000, 2.5))
+    }
+
+    @objc private func padHeld(_ g: UILongPressGestureRecognizer) {
+        let at = g.location(in: self)
+        switch g.state {
+        case .began:
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            holdLast = at
+            session.press(RemoteSession.Button.left, at: pointer)
+        case .changed:
+            movePointer(by: CGPoint(x: at.x - holdLast.x, y: at.y - holdLast.y), gain: 1)
+            holdLast = at
+        default:
+            session.release(RemoteSession.Button.left, at: pointer)
+        }
+    }
+
+    /// Move the pointer by `t` points of finger travel (held buttons stay held).
+    private func movePointer(by t: CGPoint, gain: CGFloat) {
+        guard imageSize.width > 0 else { return }
+        let scale = gain / zoomScale
+        pointer.x = min(max(pointer.x + t.x * scale, 0), imageSize.width - 1)
+        pointer.y = min(max(pointer.y + t.y * scale, 0), imageSize.height - 1)
+        session.move(to: pointer)
+        keepPointerInView()
+        placeCursor()
+    }
+
+    private func placeCursor() {
+        cursor.isHidden = !trackpad || imageSize == .zero
+        guard !cursor.isHidden else { return }
+        // In content coordinates, so it scrolls with the picture but keeps its size.
+        cursor.frame.origin = screen.convert(pointer, to: self)
+        bringSubviewToFront(cursor)
+    }
+
+    /// Scroll a zoomed picture so the pointer stays at least `margin` inside the view.
+    private func keepPointerInView() {
+        let margin: CGFloat = 44
+        let p = screen.convert(pointer, to: self)
+        var offset = contentOffset
+        let visible = CGRect(origin: offset, size: bounds.size).insetBy(dx: margin, dy: margin)
+        if p.x < visible.minX { offset.x -= visible.minX - p.x }
+        if p.x > visible.maxX { offset.x += p.x - visible.maxX }
+        if p.y < visible.minY { offset.y -= visible.minY - p.y }
+        if p.y > visible.maxY { offset.y += p.y - visible.maxY }
+        let minX = -contentInset.left, minY = -contentInset.top
+        offset.x = min(max(offset.x, minX), max(minX, contentSize.width + contentInset.right - bounds.width))
+        offset.y = min(max(offset.y, minY), max(minY, contentSize.height + contentInset.bottom - bounds.height))
+        if offset != contentOffset { contentOffset = offset }
+    }
+}
+
+/// Trackpad mode's pointer: an arrow drawn at a fixed size, its tip at the view's origin.
+final class CursorView: UIView {
+    init() {
+        super.init(frame: CGRect(x: 0, y: 0, width: 14, height: 21))
+        isUserInteractionEnabled = false
+        let arrow = UIBezierPath()
+        for (i, p) in [(0, 0), (0, 16.5), (4, 12.8), (6.8, 19), (9.4, 17.9), (6.7, 11.8), (11.8, 11.8)].enumerated() {
+            let pt = CGPoint(x: p.0, y: p.1)
+            if i == 0 { arrow.move(to: pt) } else { arrow.addLine(to: pt) }
+        }
+        arrow.close()
+        let shape = CAShapeLayer()
+        shape.path = arrow.cgPath
+        shape.fillColor = UIColor.black.cgColor
+        shape.strokeColor = UIColor.white.cgColor
+        shape.lineWidth = 1.2
+        shape.lineJoin = .round
+        // Readable on light and dark parts of the Mac's screen.
+        shape.shadowColor = UIColor.black.cgColor
+        shape.shadowOpacity = 0.35
+        shape.shadowRadius = 1.5
+        shape.shadowOffset = CGSize(width: 0, height: 1)
+        layer.addSublayer(shape)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }
