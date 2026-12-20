@@ -1,0 +1,81 @@
+import Foundation
+import Observation
+import Security
+
+/// A saved Mac. The password is kept in the Keychain, never here.
+struct Connection: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var name = ""
+    var host = ""
+    var port = 5900
+    var username = ""
+
+    var title: String { name.isEmpty ? host : name }
+}
+
+/// The saved connections, kept in UserDefaults.
+@MainActor @Observable
+final class ConnectionStore {
+    private static let key = "connections"
+    private(set) var connections: [Connection] = []
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.key),
+           let saved = try? JSONDecoder().decode([Connection].self, from: data) {
+            connections = saved
+        }
+    }
+
+    func save(_ c: Connection, password: String?) {
+        if let i = connections.firstIndex(where: { $0.id == c.id }) {
+            connections[i] = c
+        } else {
+            connections.append(c)
+        }
+        if let password { Keychain.set(password, for: c.id) }
+        persist()
+    }
+
+    func delete(at offsets: IndexSet) {
+        for i in offsets { Keychain.delete(connections[i].id) }
+        connections.remove(atOffsets: offsets)
+        persist()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(connections) {
+            UserDefaults.standard.set(data, forKey: Self.key)
+        }
+    }
+}
+
+/// Passwords as generic Keychain items, one per connection.
+enum Keychain {
+    private static let service = "SeeMyMac"
+
+    private static func query(_ id: UUID) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: id.uuidString]
+    }
+
+    static func get(_ id: UUID) -> String? {
+        var q = query(id)
+        q[kSecReturnData as String] = true
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func set(_ password: String, for id: UUID) {
+        delete(id)
+        var q = query(id)
+        q[kSecValueData as String] = Data(password.utf8)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func delete(_ id: UUID) {
+        SecItemDelete(query(id) as CFDictionary)
+    }
+}

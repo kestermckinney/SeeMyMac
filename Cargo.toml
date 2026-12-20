@@ -7,12 +7,23 @@ rust-version = "1.100"
 license = "MIT"
 default-run = "see_my_mac"
 
+[workspace]
+# ios/core is the C interface the iPhone app links. tools/ holds standalone crates.
+members = [".", "ios/core"]
+exclude = ["tools"]
+
+[features]
+# The GPUI desktop app (macOS, Windows, Linux). The iPhone build (ios/) turns it off and uses
+# only the protocol code through the seemymac_ffi crate.
+default = ["desktop"]
+desktop = ["dep:gpui", "dep:gpui_platform"]
+
 [dependencies]
-gpui = "0.3.0"
+gpui = { version = "0.3.0", optional = true }
 # The platform backends (macOS, Windows, Linux), split out of gpui in 0.3. gpui_platform
 # turns the macOS and Linux backends' defaults off: without font-kit macOS draws no text,
 # and without wayland and x11 Linux has no display server.
-gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 anyhow = "1.0"
 log = "0.4"
@@ -91,6 +102,10 @@ keyring = { version = "3", features = ["apple-native"] }
 # Real display positions (gpui reports every display at 0, 0 on macOS).
 core-graphics = "0.24"
 
+# The iPhone build keeps passwords in the iOS Keychain.
+[target.'cfg(target_os = "ios")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
 [profile.dev.package."*"]
 # Every dependency optimised, without debug assertions or overflow checks, even
 # in debug builds: otherwise rust_h265 (which also checks every shared-table
@@ -136,6 +151,11 @@ gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
 
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
+
+[[bin]]
+name = "see_my_mac"
+path = "src/main.rs"
+required-features = ["desktop"]
 
 # This allows running the ui_driver tool from the main project
 [[bin]]

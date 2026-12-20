@@ -1,0 +1,17 @@
+[package]
+name = "seemymac_ffi"
+version = "0.6.1"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+description = "C interface to SeeMyMac's protocol code, for the iPhone app"
+publish = false
+
+[lib]
+# staticlib for the iPhone app (packaged as an XCFramework by ios/build-core.sh);
+# lib so the tests can call the functions directly.
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+see_my_mac = { path = "../..", default-features = false }
+env_logger = "0.10"

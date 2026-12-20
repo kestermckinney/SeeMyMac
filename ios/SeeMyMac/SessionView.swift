@@ -1,0 +1,78 @@
+import SwiftUI
+
+/// Connects to one Mac and shows its screen.
+struct SessionView: View {
+    let connection: Connection
+    @Environment(ConnectionStore.self) private var store
+    @State private var session = RemoteSession()
+    @State private var keyboardShown = false
+    @State private var askingPassword = false
+    @State private var password = ""
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            RemoteScreen(session: session, keyboardShown: $keyboardShown)
+                .ignoresSafeArea(edges: [.horizontal, .bottom])
+            status
+        }
+        .navigationTitle(connection.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar {
+            if case .connected = session.phase {
+                Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
+                       systemImage: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") {
+                    keyboardShown.toggle()
+                }
+            }
+        }
+        .onAppear(perform: connect)
+        .onDisappear { session.disconnect() }
+        .onChange(of: session.phase) { _, phase in
+            if case .disconnected(_, true) = phase {
+                password = ""
+                askingPassword = true
+            }
+        }
+        .alert("Sign in to \(connection.title)", isPresented: $askingPassword) {
+            SecureField("Password", text: $password)
+            Button("Cancel", role: .cancel) {}
+            Button("Connect") {
+                store.save(connection, password: password)
+                connect()
+            }
+        } message: {
+            if case .disconnected(let reason?, _) = session.phase { Text(reason) }
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch session.phase {
+        case .connecting(let stage):
+            VStack(spacing: 12) {
+                ProgressView().tint(.white)
+                Text(stage).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
+            }
+            .padding()
+        case .connected:
+            EmptyView()
+        case .disconnected(let reason, _):
+            ContentUnavailableView {
+                Label("Disconnected", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+            } description: {
+                Text(reason ?? "The connection was closed.")
+            } actions: {
+                Button("Reconnect", action: connect).buttonStyle(.borderedProminent)
+            }
+            .foregroundStyle(.white)
+            .background(.black.opacity(0.7))
+        }
+    }
+
+    private func connect() {
+        keyboardShown = false
+        session.connect(host: connection.host, port: connection.port, username: connection.username,
+                        password: Keychain.get(connection.id) ?? "")
+    }
+}
