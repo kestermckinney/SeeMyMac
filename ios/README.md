@@ -52,7 +52,15 @@ Test the C interface with `cargo test -p seemymac_ffi`.
   isn't checked on a timer, because each read of another app's text can bring up iOS's
   "Allow Paste" prompt (Settings → SeeMyMac → Paste from Other Apps → Allow stops it).
 
+- Finds Macs with Screen Sharing turned on (`_rfb._tcp`) through the system's Bonjour
+  (NWBrowser, then dns_sd for the host name and IPv4 address) while the list is on screen.
+  Tap one to save it, with its `.local` host name. Macs already saved, by name, host name
+  or address, aren't offered again. This doesn't use the desktop's `discover.rs`: its
+  mdns-sd sends its own multicast, which iOS allows only with a multicast entitlement Apple
+  grants on request. The Tailscale search isn't available either (there's no Tailscale
+  command-line tool on iOS).
+
 ## Next
 
-- Bonjour discovery (`discover.rs`), trackpad-style pointer mode
+- Trackpad-style pointer mode
 - Apple High Performance (hp/) with VideoToolbox decode, then RDP

@@ -1,31 +1,75 @@
 import SwiftUI
 
-/// The list of saved Macs. Tap one to connect.
+/// The saved Macs, then the Macs Bonjour finds on the local network. Tap a saved Mac to
+/// connect; tap a found one to save it (with its user name and password).
 struct ConnectionsView: View {
     @Environment(ConnectionStore.self) private var store
     @State private var editing: Connection?
+    @State private var browser = MacBrowser()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showing = false
+
+    /// Found Macs not saved yet.
+    private var unsaved: [FoundMac] {
+        browser.found.filter { f in !store.connections.contains { f.matches($0) } }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(store.connections) { c in
-                    NavigationLink(value: c) {
-                        VStack(alignment: .leading) {
-                            Text(c.title).font(.headline)
-                            Text(c.port == 5900 ? c.host : "\(c.host):\(c.port)")
-                                .font(.subheadline).foregroundStyle(.secondary)
+                Section(store.connections.isEmpty ? "" : "Saved") {
+                    if store.connections.isEmpty {
+                        Text("No saved Macs yet. Pick one found on this network, or add one with +.")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(store.connections) { c in
+                        NavigationLink(value: c) {
+                            VStack(alignment: .leading) {
+                                Text(c.title).font(.headline)
+                                Text(c.port == 5900 ? c.host : "\(c.host):\(c.port)")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        .swipeActions(edge: .leading) {
+                            Button("Edit") { editing = c }.tint(.blue)
                         }
                     }
-                    .swipeActions(edge: .leading) {
-                        Button("Edit") { editing = c }.tint(.blue)
-                    }
+                    .onDelete { store.delete(at: $0) }
                 }
-                .onDelete { store.delete(at: $0) }
-            }
-            .overlay {
-                if store.connections.isEmpty {
-                    ContentUnavailableView("No Macs", systemImage: "desktopcomputer",
-                                           description: Text("Add a Mac with Screen Sharing turned on."))
+                Section {
+                    ForEach(unsaved) { f in
+                        Button {
+                            editing = Connection(name: f.name, host: f.host ?? "", port: f.port)
+                        } label: {
+                            HStack {
+                                Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
+                                VStack(alignment: .leading) {
+                                    Text(f.name).foregroundStyle(.primary)
+                                    Text([f.host, f.ip].compactMap { $0 }.joined(separator: " · "))
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "plus.circle").foregroundStyle(.tint)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        // Normal text colours, not the whole row tinted.
+                        .buttonStyle(.plain)
+                        // Not until its host name is known.
+                        .disabled(f.host == nil)
+                        .opacity(f.host == nil ? 0.5 : 1)
+                    }
+                    if unsaved.isEmpty, browser.problem == nil {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text(browser.found.isEmpty ? "Looking for Macs…" : "Every Mac found here is saved.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("On This Network")
+                } footer: {
+                    Text(browser.problem ?? "Macs with Screen Sharing turned on in System Settings → General → Sharing.")
                 }
             }
             .navigationTitle("SeeMyMac")
@@ -34,6 +78,12 @@ struct ConnectionsView: View {
                 Button("Add", systemImage: "plus") { editing = Connection() }
             }
             .sheet(item: $editing) { EditConnectionView(connection: $0) }
+            // Browse only while the list is on screen and the app is in front.
+            .onAppear { showing = true; browser.start() }
+            .onDisappear { showing = false; browser.stop() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, showing { browser.start() } else if phase == .background { browser.stop() }
+            }
         }
     }
 }
