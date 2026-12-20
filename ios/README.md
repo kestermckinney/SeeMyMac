@@ -46,7 +46,13 @@ Test the C interface with `cargo test -p seemymac_ffi`.
   Command-Z and the like should reach the Mac; iOS keeps Command-Tab and Command-Space.
   Not yet checked with a real keyboard: XCUITest's simulated keys carry no modifiers.
 
+- Clipboard sync (per Mac, on by default). The Mac's copied text goes straight onto the
+  iPhone's clipboard. Text copied on the iPhone goes to the Mac when a session connects
+  and whenever SeeMyMac comes back to the front, if iOS says the clipboard changed. It
+  isn't checked on a timer, because each read of another app's text can bring up iOS's
+  "Allow Paste" prompt (Settings → SeeMyMac → Paste from Other Apps → Allow stops it).
+
 ## Next
 
-- Clipboard sync, Bonjour discovery (`discover.rs`), trackpad-style pointer mode
+- Bonjour discovery (`discover.rs`), trackpad-style pointer mode
 - Apple High Performance (hp/) with VideoToolbox decode, then RDP

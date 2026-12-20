@@ -9,8 +9,24 @@ struct Connection: Codable, Identifiable, Hashable {
     var host = ""
     var port = 5900
     var username = ""
+    /// Keep this iPhone's clipboard text and the Mac's in step.
+    var shareClipboard = true
 
     var title: String { name.isEmpty ? host : name }
+}
+
+extension Connection {
+    // Connections saved before a field existed load with its default.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = Connection()
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? d.id
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? d.name
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? d.host
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? d.port
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? d.username
+        shareClipboard = try c.decodeIfPresent(Bool.self, forKey: .shareClipboard) ?? d.shareClipboard
+    }
 }
 
 /// The saved connections, kept in UserDefaults.

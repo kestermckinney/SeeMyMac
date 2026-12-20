@@ -2,6 +2,7 @@ import CoreGraphics
 import Observation
 import QuartzCore
 import SeeMyMacCore
+import UIKit
 
 /// One VNC connection, driven from the display link: each tick drains the core's
 /// events and hands the picture's changed areas to the screen's renderer.
@@ -18,8 +19,14 @@ final class RemoteSession {
     private(set) var size = CGSize.zero
     /// The view drawing the picture; it is fed on each tick.
     @ObservationIgnored weak var renderer: ScreenRenderer?
-    /// The Mac's clipboard, as it last sent it.
-    private(set) var remoteClipboard: String?
+    /// Keep the iPhone's clipboard text and the Mac's in step (the connection's setting).
+    @ObservationIgnored var shareClipboard = true
+    /// The clipboard text both sides last agreed on, so a change is sent once and the
+    /// Mac's own text is not sent back to it.
+    @ObservationIgnored private var clipSynced: String?
+    /// The iPhone clipboard's change count when it was last looked at or written. Shared
+    /// by all sessions: a change is news to whichever one is open.
+    @ObservationIgnored private static var clipSeen = -1
 
     @ObservationIgnored private var raw: OpaquePointer?
     @ObservationIgnored private var link: CADisplayLink?
@@ -31,6 +38,7 @@ final class RemoteSession {
 
     func connect(host: String, port: Int, username: String, password: String) {
         disconnect()
+        clipSynced = nil
         phase = .connecting("Starting…")
         size = .zero
         renderer?.reset()
@@ -155,8 +163,31 @@ final class RemoteSession {
         }
     }
 
-    func setRemoteClipboard(_ text: String) {
-        smm_session_set_clipboard(raw, text)
+    // MARK: Clipboard
+
+    /// Send the iPhone's clipboard text to the Mac if it changed since it was last looked
+    /// at. Reading another app's text makes iOS ask "Allow Paste", so this runs only when a
+    /// session connects and when the app comes back to the front, not on a timer; and it
+    /// reads only when iOS says the clipboard changed, which needs no permission.
+    func sendClipboardIfChanged() {
+        guard shareClipboard, case .connected = phase else { return }
+        let board = UIPasteboard.general
+        guard board.changeCount != Self.clipSeen else { return }
+        Self.clipSeen = board.changeCount
+        guard board.hasStrings, let text = board.string, !text.isEmpty, text != clipSynced else { return }
+        // Macs expect Unix line endings.
+        smm_session_set_clipboard(raw, text.replacingOccurrences(of: "\r\n", with: "\n"))
+        clipSynced = text
+        Log.screen.info("Sent the clipboard to the Mac (\(text.count) characters)")
+    }
+
+    /// The Mac's clipboard changed: put its text on the iPhone's.
+    private func receivedClipboard(_ text: String) {
+        guard shareClipboard, text != clipSynced else { return }
+        clipSynced = text
+        UIPasteboard.general.string = text
+        Self.clipSeen = UIPasteboard.general.changeCount
+        Log.screen.info("Took the Mac's clipboard (\(text.count) characters)")
     }
 
     private func pointer(_ p: CGPoint, buttons: UInt8) {
@@ -180,12 +211,13 @@ final class RemoteSession {
             case Int32(SMM_EVENT_CONNECTED):
                 Log.screen.info("Connected: \(ev.width)x\(ev.height)")
                 phase = .connected(name: text ?? "")
+                sendClipboardIfChanged()
             case Int32(SMM_EVENT_DISCONNECTED), Int32(SMM_EVENT_SESSION_ENDED):
                 Log.screen.info("Disconnected: \(text ?? "closed", privacy: .public)")
                 phase = .disconnected(reason: text, loginRejected: ev.login_rejected)
                 link?.invalidate()
                 link = nil
-            case Int32(SMM_EVENT_CLIPBOARD): remoteClipboard = text
+            case Int32(SMM_EVENT_CLIPBOARD): if let text { receivedClipboard(text) }
             default: break
             }
         }

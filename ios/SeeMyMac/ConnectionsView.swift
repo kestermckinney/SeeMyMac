@@ -59,6 +59,11 @@ struct EditConnectionView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("Password", text: $password)
                 }
+                Section {
+                    Toggle("Share Clipboard", isOn: $connection.shareClipboard)
+                } footer: {
+                    Text("Text copied on the Mac can be pasted on this iPhone, and text copied here is sent to the Mac when you connect or return to SeeMyMac. iOS may ask you to allow pasting.")
+                }
             }
             .navigationTitle(connection.host.isEmpty ? "New Mac" : connection.title)
             .navigationBarTitleDisplayMode(.inline)

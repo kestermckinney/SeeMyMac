@@ -4,6 +4,7 @@ import SwiftUI
 struct SessionView: View {
     let connection: Connection
     @Environment(ConnectionStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
     @State private var session = RemoteSession()
     @State private var keyboardShown = false
     @State private var askingPassword = false
@@ -30,6 +31,10 @@ struct SessionView: View {
         }
         .onAppear(perform: connect)
         .onDisappear { session.disconnect() }
+        // Back from another app, perhaps with something copied there for the Mac.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { session.sendClipboardIfChanged() }
+        }
         .onChange(of: session.phase) { _, phase in
             if case .disconnected(_, true) = phase {
                 password = ""
@@ -73,6 +78,7 @@ struct SessionView: View {
 
     private func connect() {
         keyboardShown = false
+        session.shareClipboard = connection.shareClipboard
         session.connect(host: connection.host, port: connection.port, username: connection.username,
                         password: Keychain.get(connection.id) ?? "")
     }
