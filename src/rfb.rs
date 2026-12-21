@@ -786,6 +786,7 @@ fn read_loop(
     events: &Sender<Event>,
     transfers: &filecopy::Transfers,
 ) -> Result<()> {
+    let trace = crate::session_timing::enabled();
     let mut zrle = Zrle::new();
     let mut meter = StatsMeter::new();
     loop {
@@ -794,7 +795,7 @@ fn read_loop(
                 rd_u8(stream)?;
                 let rects = rd_u16(stream)?;
                 for _ in 0..rects {
-                    read_rect(stream, fb, &mut zrle)?;
+                    read_rect(stream, fb, &mut zrle, trace)?;
                 }
                 meter.busy(zrle.take_time());
                 meter.picture();
@@ -872,7 +873,7 @@ fn read_loop(
     }
 }
 
-fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) -> Result<()> {
+fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle, trace: bool) -> Result<()> {
     let x = rd_u16(r)? as u32;
     let y = rd_u16(r)? as u32;
     let w = rd_u16(r)? as u32;
@@ -884,7 +885,7 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
                 bail!("raw rectangle too large");
             }
             let data = read_exact_n(r, (w * h * 4) as usize)?;
-            write_rect(fb, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &data))?;
+            write_rect(fb, trace, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &data))?;
         }
         ENC_ZRLE => {
             let n = rd_u32(r)? as usize;
@@ -893,12 +894,12 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
             }
             let compressed = read_exact_n(r, n)?;
             let pixels = zrle.decode(&compressed, w, h)?;
-            write_rect(fb, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &pixels))?;
+            write_rect(fb, trace, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &pixels))?;
         }
         ENC_COPYRECT => {
             let sx = rd_u16(r)? as u32;
             let sy = rd_u16(r)? as u32;
-            write_rect(fb, w as usize * h as usize * 8, |f| f.copy_rect(sx, sy, x, y, w, h))?;
+            write_rect(fb, trace, w as usize * h as usize * 8, |f| f.copy_rect(sx, sy, x, y, w, h))?;
         }
         ENC_DESKTOP_SIZE => {
             check_size(w, h)?;
@@ -940,12 +941,15 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
     Ok(())
 }
 
-fn write_rect(fb: &Mutex<Framebuffer>, bytes: usize, write: impl FnOnce(&mut Framebuffer) -> Result<()>) -> Result<()> {
-    let requested = crate::session_timing::enabled().then(Instant::now);
+fn write_rect(fb: &Mutex<Framebuffer>, trace: bool, bytes: usize, write: impl FnOnce(&mut Framebuffer) -> Result<()>) -> Result<()> {
+    if !trace {
+        return write(&mut fb.lock().unwrap());
+    }
+    let requested = Instant::now();
     let mut frame = fb.lock().unwrap();
-    let acquired = requested.map(|_| Instant::now());
+    let acquired = Instant::now();
     write(&mut frame)?;
-    if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, frame.timing.as_mut()) {
+    if let Some(timing) = frame.timing.as_mut() {
         timing.copied(bytes, acquired.duration_since(requested), acquired.elapsed());
         if bytes > 0 {
             frame.record_decoded(None);

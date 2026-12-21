@@ -20,6 +20,13 @@ use std::time::{Duration, Instant};
 /// A running connection. Opaque to C.
 pub struct SmmSession {
     handle: Handle,
+    trace: bool,
+}
+
+impl SmmSession {
+    fn new(handle: Handle) -> Self {
+        Self { handle, trace: see_my_mac::session_timing::enabled() }
+    }
 }
 
 pub const SMM_EVENT_STAGE: i32 = 1;
@@ -108,7 +115,7 @@ pub extern "C" fn smm_vnc_connect(host: *const c_char, port: u16, username: *con
     let handle = rfb::connect(cfg);
     // Keep the changed areas for smm_session_upload.
     handle.fb.lock().unwrap().dirty = Some(Vec::new());
-    Box::into_raw(Box::new(SmmSession { handle }))
+    Box::into_raw(Box::new(SmmSession::new(handle)))
 }
 
 /// Start an RDP connection (Windows, or a Linux RDP server) on a background thread, for a
@@ -123,7 +130,7 @@ pub extern "C" fn smm_rdp_connect(host: *const c_char, port: u16, username: *con
     cfg.clipboard = clipboard;
     let handle = see_my_mac::rdp::connect(cfg);
     handle.fb.lock().unwrap().dirty = Some(Vec::new());
-    Box::into_raw(Box::new(SmmSession { handle }))
+    Box::into_raw(Box::new(SmmSession::new(handle)))
 }
 
 /// Start an Apple High Performance connection (macOS 14 or later on Apple silicon) on a
@@ -144,7 +151,7 @@ pub extern "C" fn smm_hp_connect(host: *const c_char, port: u16, username: *cons
         virtual_displays: 1,
         demo: false,
     };
-    Box::into_raw(Box::new(SmmSession { handle: see_my_mac::hp::connect(cfg) }))
+    Box::into_raw(Box::new(SmmSession::new(see_my_mac::hp::connect(cfg))))
 }
 
 /// Close the connection and release the session.
@@ -238,7 +245,24 @@ pub extern "C" fn smm_session_upload(
     ctx: *mut c_void,
 ) -> SmmFrameInfo {
     let (Some(s), Some(sink)) = (session(s), sink) else { return SmmFrameInfo::default() };
-    let requested = see_my_mac::session_timing::enabled().then(Instant::now);
+    // Specialize the upload loop so ordinary sessions do no diagnostic work per rectangle.
+    if s.trace {
+        upload::<true>(s, width, height, since_version, everything, sink, ctx)
+    } else {
+        upload::<false>(s, width, height, since_version, everything, sink, ctx)
+    }
+}
+
+fn upload<const TRACE: bool>(
+    s: &SmmSession,
+    width: u32,
+    height: u32,
+    since_version: u64,
+    everything: bool,
+    sink: unsafe extern "C" fn(*mut c_void, SmmRect, *const u8, usize),
+    ctx: *mut c_void,
+) -> SmmFrameInfo {
+    let requested = TRACE.then(Instant::now);
     let mut f = s.handle.fb.lock().unwrap();
     let acquired = requested.map(|_| Instant::now());
     let info = SmmFrameInfo { width: f.width, height: f.height, version: f.version };
@@ -259,7 +283,7 @@ pub extern "C" fn smm_session_upload(
         }
         let at = y as usize * stride + x as usize * 4;
         unsafe { sink(ctx, SmmRect { x, y, width: w, height: h }, f.bgra.as_ptr().add(at), stride) };
-        if acquired.is_some() {
+        if TRACE {
             bytes += w as usize * h as usize * 4;
         }
     }
@@ -281,7 +305,7 @@ pub extern "C" fn smm_session_upload(
 pub extern "C" fn smm_session_copy_hardware_frame(s: *const SmmSession, since_version: u64, info: *mut SmmFrameInfo) -> *mut c_void {
     let Some(s) = session(s) else { return ptr::null_mut() };
     #[cfg(target_os = "ios")]
-    let requested = see_my_mac::session_timing::enabled().then(Instant::now);
+    let requested = s.trace.then(Instant::now);
     #[allow(unused_mut)]
     let mut f = s.handle.fb.lock().unwrap();
     #[cfg(target_os = "ios")]
@@ -358,7 +382,7 @@ pub extern "C" fn smm_session_stats(s: *const SmmSession) -> SmmStats {
 #[no_mangle]
 pub extern "C" fn smm_session_trace_frame(s: *const SmmSession, version: u64, report: bool, draws: u64) {
     let Some(s) = session(s) else { return };
-    if !see_my_mac::session_timing::enabled() {
+    if !s.trace {
         return;
     }
     let mut f = s.handle.fb.lock().unwrap();
@@ -647,7 +671,7 @@ mod tests {
         let (in_tx, _in_rx) = std::sync::mpsc::channel();
         let fb = std::sync::Arc::new(std::sync::Mutex::new(rfb::Framebuffer::default()));
         let closer: rfb::Closer = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let s = Box::into_raw(Box::new(SmmSession { handle: Handle::from_parts(ev_rx, fb.clone(), in_tx, closer) }));
+        let s = Box::into_raw(Box::new(SmmSession::new(Handle::from_parts(ev_rx, fb.clone(), in_tx, closer))));
         assert_eq!(smm_session_stats(s), SmmStats::default());
         let now = std::time::Instant::now();
         let st = Stats { decoder: Decoder::HevcGpu, pictures_per_sec: 30.0, decode_ms: 12.0, decode_ms_max: 20.0, behind_ms: 40.0, dropped: 2, at: Some(now) };
@@ -666,7 +690,7 @@ mod tests {
         let (in_tx, _in_rx) = std::sync::mpsc::channel();
         let fb = std::sync::Arc::new(std::sync::Mutex::new(rfb::Framebuffer::default()));
         let closer: rfb::Closer = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let s = Box::into_raw(Box::new(SmmSession { handle: Handle::from_parts(ev_rx, fb.clone(), in_tx, closer) }));
+        let s = Box::into_raw(Box::new(SmmSession::new(Handle::from_parts(ev_rx, fb.clone(), in_tx, closer))));
         let rect = |x, y, width, height| SmmRect { x, y, width, height };
         {
             let mut f = fb.lock().unwrap();

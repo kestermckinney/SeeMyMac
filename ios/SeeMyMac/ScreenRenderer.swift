@@ -274,7 +274,6 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         }
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         let b = view.bounds
-        var drewPicture = false
         if let texture, !pictureRect.isEmpty, b.width > 0, b.height > 0 {
             // Points to normalised device coordinates (y up).
             var rect = SIMD4<Float>(Float(pictureRect.minX / b.width * 2 - 1), Float(1 - pictureRect.minY / b.height * 2),
@@ -287,13 +286,12 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
                 encoder.setFragmentSamplerState(sampler, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 draws += 1
-                drewPicture = true
+                if Self.traceFrames { submittedVersion = textureVersion }
             }
         }
         encoder.endEncoding()
         commands.present(drawable)
         commands.commit()
-        if Self.traceFrames, drewPicture { submittedVersion = textureVersion }
     }
 
     /// `clipRect` (or the whole view) in the drawable's pixels; nil when none of it is in view.
