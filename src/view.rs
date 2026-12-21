@@ -1433,6 +1433,17 @@ impl Render for App {
         let corner = if NATIVE_FRAME || self.st.full || window.is_maximized() { 0.0 } else { 10.0 };
         self.corner_radius = corner;
         let view = self.st.view;
+        if let Some(start) = self.launch_start {
+            // GPUI's next-frame callback is a proxy for presentation.
+            if !self.launch_frame_scheduled {
+                self.launch_frame_scheduled = true;
+                window.on_next_frame(move |_, _| Self::trace_launch(start.elapsed(), "first_window_frame_proxy"));
+            }
+            if view == View::Menu {
+                self.launch_start = None;
+                window.on_next_frame(move |_, _| Self::trace_launch(start.elapsed(), "interactive_list_frame_proxy"));
+            }
+        }
         let capture = self.settings.capture_system_keys && view == View::Idle && self.active_session().map_or(false, |s| s.status == Status::Connected);
         if let Some(s) = &mut self.shortcuts {
             s.set(capture);

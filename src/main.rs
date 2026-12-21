@@ -6,17 +6,29 @@ use gpui::{prelude::*, px, size, Bounds, SharedString, TitlebarOptions, WindowBa
 use see_my_mac::{app::App, model::Store, settings::Settings};
 
 fn main() {
+    let entry = std::time::Instant::now();
+    let launch_start = (std::env::var("SEEMYMAC_LAUNCH_TIMING").as_deref() == Ok("1")).then_some(entry);
+    if launch_start.is_some() {
+        App::trace_launch(std::time::Duration::ZERO, "entry");
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("see_my_mac=info")).format_timestamp_millis().init();
-    gpui_platform::application().with_assets(see_my_mac::view::Assets).run(|cx: &mut gpui::App| {
+    gpui_platform::application().with_assets(see_my_mac::view::Assets).run(move |cx: &mut gpui::App| {
         let store = Store::load(Store::default_path());
+        if let Some(start) = launch_start {
+            App::trace_launch(start.elapsed(), "store_ready");
+        }
         let settings = Settings::load(Settings::default_path());
         // Prefer the design's Inter font when installed; otherwise the system default.
+        let font_start = launch_start.map(|_| std::time::Instant::now());
         let font = cx
             .text_system()
             .all_font_names()
             .into_iter()
             .find(|n| n == "Inter")
             .map(SharedString::from);
+        if let Some(start) = font_start {
+            App::trace_launch(start.elapsed(), "font_lookup_duration");
+        }
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let native_frame = see_my_mac::view::NATIVE_FRAME;
         let opening = cx.open_window(
@@ -30,10 +42,11 @@ fn main() {
                 app_id: Some("io.github.kestermckinney.SeeMyMac".into()),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 set_window_icon(window);
                 cx.new(|cx| {
                     let mut app = App::with_settings(store, settings, font, window, cx);
+                    app.launch_start = launch_start;
                     app.shortcuts = Some(see_my_mac::inhibit::Shortcuts::for_window(window));
                     app.auto_update_check(cx);
                     app

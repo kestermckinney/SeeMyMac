@@ -208,6 +208,8 @@ pub struct PwPrompt {
 }
 
 pub struct App {
+    pub launch_start: Option<Instant>,
+    pub(crate) launch_frame_scheduled: bool,
     pub store: Store,
     pub settings: Settings,
     pub settings_tab: SettingsTab,
@@ -338,6 +340,10 @@ fn make_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
 }
 
 impl App {
+    pub fn trace_launch(elapsed: Duration, event: &str) {
+        eprintln!("launch_timing {event} {:.3} ms", elapsed.as_secs_f64() * 1000.0);
+    }
+
     pub fn new(store: Store, font: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_settings(store, Settings::default(), font, window, cx)
     }
@@ -347,6 +353,8 @@ impl App {
         window.focus(&focus, cx);
         let (wake, woken) = async_channel::bounded::<()>(1);
         let mut app = Self {
+            launch_start: None,
+            launch_frame_scheduled: false,
             wake,
             store,
             settings,

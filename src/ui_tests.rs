@@ -134,6 +134,30 @@ fn draw(cx: &mut VisualTestContext) {
     let _ = cx.update(|window, cx| window.draw(cx));
 }
 
+#[gpui::test]
+fn launch_timing_schedules_each_frame_milestone_once(cx: &mut TestAppContext) {
+    for store in [Store::default(), store_with(None)] {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = App::new(store, None, window, cx);
+            app.launch_start = Some(Instant::now());
+            app
+        });
+        draw(cx);
+        assert!(view.read_with(cx, |app, _| app.launch_start.is_some()));
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 1);
+        draw(cx);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+
+        cx.update(|window, cx| view.update(cx, |app, cx| app.toggle_menu(window, cx)));
+        draw(cx);
+        assert_eq!(view.read_with(cx, |app, _| app.st.view), View::Menu);
+        assert!(view.read_with(cx, |app, _| app.launch_start.is_none()));
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 1);
+        draw(cx);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+}
+
 fn tick_until(cx: &mut VisualTestContext, view: &gpui::Entity<App>, what: &str, ok: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {

@@ -169,10 +169,19 @@ struct ConnectionsView: View {
             }
             .sheet(isPresented: $showingTailscale) { TailscaleView() }
             // Browse only while the list is on screen and the app is in front.
-            .onAppear { showing = true; browser.start() }
+            .onAppear {
+                LaunchTiming.listDidAppear(active: scenePhase == .active)
+                showing = true
+                browser.start()
+            }
             .onDisappear { showing = false; browser.stop() }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active, showing { browser.start() } else if phase == .background { browser.stop() }
+                if phase == .active, showing {
+                    LaunchTiming.listBecameActive()
+                    browser.start()
+                } else if phase == .background {
+                    browser.stop()
+                }
             }
         }
     }
