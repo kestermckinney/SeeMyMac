@@ -20,6 +20,9 @@ targets:
     dependencies:
       - framework: build/SeeMyMacCore.xcframework
         embed: false
+      # The built-in Tailscale node (ios/tailnet, Go), built by build-tailnet.sh.
+      - framework: build/TailnetCore.xcframework
+        embed: false
       # What the Rust core links (cargo rustc -- --print native-static-libs).
       - sdk: Security.framework
       - sdk: VideoToolbox.framework
@@ -28,6 +31,8 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: libz.tbd
       - sdk: libiconv.tbd
+      - sdk: libresolv.tbd
+      - sdk: SafariServices.framework
     info:
       path: SeeMyMac/Info.plist
       properties:

@@ -1093,14 +1093,36 @@ pub fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, fb2: Option<&Arc<Mutex<Fr
     stage("Resolving the Mac's address…".into());
     let addr = net::resolve_ipv4(&cfg.host, cfg.port)?;
     let video_port = cfg.port.checked_add(1).ok_or_else(|| anyhow!("invalid port"))?;
-    let host_ctrl = SocketAddrV4::new(*addr.ip(), cfg.port);
-    let host_video = SocketAddrV4::new(*addr.ip(), video_port);
-    let ctrl = net::bind_udp(cfg.port)?;
-    let video = net::bind_udp(video_port)?;
+    // Each media socket sits on the port the Mac streams to and sends to the same port on the Mac.
+    // Through the app's own Tailscale node, the node holds that port on its tailnet address and
+    // relays over loopback instead (the relays live as long as this function, i.e. the session).
+    let node = crate::tailnet::route_v4(&addr.ip().to_string());
+    let mut relays = Vec::new();
+    let mut media = |port: u16| -> Result<(UdpSocket, SocketAddrV4)> {
+        let host = SocketAddrV4::new(*addr.ip(), port);
+        match &node {
+            Some((node, _)) => {
+                let relay = node.udp_relay(port, host).map_err(|e| anyhow!("Could not relay UDP port {port} over Tailscale: {e}"))?;
+                let to = relay.addr;
+                relays.push(relay);
+                Ok((net::bind_udp_loopback()?, to))
+            }
+            None => Ok((net::bind_udp(port)?, host)),
+        }
+    };
+    let (ctrl, host_ctrl) = media(cfg.port)?;
+    let (video, host_video) = media(video_port)?;
     // Two virtual displays: the second one's video arrives on the next port.
     let dual_wanted = cfg.virtual_displays >= 2 && fb2.is_some();
-    let host_video2 = SocketAddrV4::new(*addr.ip(), video_port.wrapping_add(1));
-    let video2 = if dual_wanted { Some(net::bind_udp(video_port + 1)?) } else { None };
+    let (video2, host_video2) = if dual_wanted {
+        let (s, a) = media(video_port + 1)?;
+        (Some(s), a)
+    } else {
+        (None, SocketAddrV4::new(*addr.ip(), video_port.wrapping_add(1)))
+    };
+    if node.is_some() {
+        log::info!("{}: media relayed through the built-in Tailscale node", cfg.host);
+    }
 
     stage("Opening the Mac's screen-sharing service…".into());
     negotiate::warmup(addr)?;
