@@ -2,12 +2,16 @@ import SwiftUI
 
 /// The saved Macs, then the Macs Bonjour finds on the local network, then the computers on the
 /// tailnet (with the built-in Tailscale node signed in). Tap a saved Mac to connect; tap a found
-/// one to save it (with its user name and password).
+/// one to save it (with its user name and password). A saved Mac with a session open shows
+/// its state and a Disconnect button: sessions stay open, in the background too, until then.
 struct ConnectionsView: View {
     @Environment(ConnectionStore.self) private var store
+    @Environment(SessionManager.self) private var sessions
     @Environment(TailnetNode.self) private var tailnet
     @State private var showingTailscale = false
     @State private var editing: Connection?
+    /// A saved computer to delete once confirmed (from its long-press menu).
+    @State private var deleting: Connection?
     @State private var browser = MacBrowser()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showing = false
@@ -31,18 +35,46 @@ struct ConnectionsView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(store.connections) { c in
+                        let open = sessions.existing(c.id)
                         NavigationLink(value: c) {
-                            VStack(alignment: .leading) {
-                                Text(c.title).font(.headline)
-                                Text((c.port == c.kind.defaultPort ? c.host : "\(c.host):\(c.port)") + (c.kind == .rdp ? " · RDP" : ""))
-                                    .font(.subheadline).foregroundStyle(.secondary)
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(c.title).font(.headline)
+                                    Text((c.port == c.kind.defaultPort ? c.host : "\(c.host):\(c.port)") + (c.kind == .rdp ? " · RDP" : ""))
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                    if let open { SessionBadge(phase: open.phase) }
+                                }
+                                if open != nil {
+                                    Spacer()
+                                    Button("Disconnect", systemImage: "xmark.circle.fill", role: .destructive) {
+                                        sessions.close(c.id)
+                                    }
+                                    .labelStyle(.iconOnly)
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                    // Its own tap, not the row's.
+                                    .buttonStyle(.borderless)
+                                }
                             }
                         }
                         .swipeActions(edge: .leading) {
                             Button("Edit") { editing = c }.tint(.blue)
+                            if open != nil {
+                                Button("Disconnect") { sessions.close(c.id) }.tint(.orange)
+                            }
+                        }
+                        .contextMenu {
+                            if open != nil {
+                                Button("Disconnect", systemImage: "xmark.circle", role: .destructive) { sessions.close(c.id) }
+                            }
+                            Button("Edit", systemImage: "pencil") { editing = c }
+                            Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
                         }
                     }
-                    .onDelete { store.delete(at: $0) }
+                    .onDelete { offsets in
+                        for i in offsets { sessions.close(store.connections[i].id) }
+                        store.delete(at: offsets)
+                    }
                 }
                 Section {
                     ForEach(unsaved) { f in
@@ -113,7 +145,7 @@ struct ConnectionsView: View {
                 }
             }
             .navigationTitle("SeeMyMac")
-            .navigationDestination(for: Connection.self) { SessionView(connection: $0) }
+            .navigationDestination(for: Connection.self) { SessionView(connection: $0, session: sessions.session(for: $0)) }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Tailscale", systemImage: tailnet.running ? "network.badge.shield.half.filled" : "network") { showingTailscale = true }
@@ -123,6 +155,18 @@ struct ConnectionsView: View {
                 }
             }
             .sheet(item: $editing) { EditConnectionView(connection: $0) }
+            .confirmationDialog("Delete \(deleting?.title ?? "")?", isPresented: Binding(
+                get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    if let c = deleting {
+                        sessions.close(c.id)
+                        store.delete(c.id)
+                    }
+                    deleting = nil
+                }
+            } message: {
+                Text("Its saved password is deleted too.")
+            }
             .sheet(isPresented: $showingTailscale) { TailscaleView() }
             // Browse only while the list is on screen and the app is in front.
             .onAppear { showing = true; browser.start() }
@@ -134,11 +178,33 @@ struct ConnectionsView: View {
     }
 }
 
+/// An open session's state, under its computer in the list.
+struct SessionBadge: View {
+    let phase: RemoteSession.Phase
+
+    var body: some View {
+        let (text, color): (String, Color) = switch phase {
+        case .connecting: ("Connecting…", .orange)
+        case .connected: ("Connected", .green)
+        case .disconnected: ("Disconnected", .gray)
+        }
+        Label {
+            Text(text)
+        } icon: {
+            Circle().fill(color).frame(width: 8, height: 8)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
+
 struct EditConnectionView: View {
     @Environment(ConnectionStore.self) private var store
+    @Environment(SessionManager.self) private var sessions
     @Environment(\.dismiss) private var dismiss
     @State var connection: Connection
     @State private var password = ""
+    @State private var confirmingDelete = false
 
     var body: some View {
         NavigationStack {
@@ -186,6 +252,22 @@ struct EditConnectionView: View {
                 } footer: {
                     Text("Text copied on the remote computer can be pasted on this iPhone, and text copied here is sent to it when you connect or return to SeeMyMac. iOS may ask you to allow pasting.")
                 }
+                // Saved computers only: a new one is simply not saved.
+                if store.isSaved(connection.id) {
+                    Section {
+                        Button("Delete Connection", role: .destructive) { confirmingDelete = true }
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .confirmationDialog("Delete \(connection.title)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    sessions.close(connection.id)
+                    store.delete(connection.id)
+                    dismiss()
+                }
+            } message: {
+                Text("Its saved password is deleted too.")
             }
             .navigationTitle(connection.host.isEmpty ? "New Connection" : connection.title)
             .navigationBarTitleDisplayMode(.inline)

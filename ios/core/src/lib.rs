@@ -357,6 +357,66 @@ pub extern "C" fn smm_session_use_virtual_display(s: *const SmmSession, width: u
     }
 }
 
+/// One of the remote computer's displays (Apple High Performance): its id and its place
+/// in the whole desktop, in backing pixels.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct SmmDisplay {
+    pub id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The monitors within the picture, in picture pixels, left to right: the screens a VNC
+/// server reports, or the displays in an Apple High Performance picture of the whole
+/// desktop. Writes up to `max` of them to `out` (may be null) and returns how many there
+/// are: 0 when the picture is one monitor or the layout isn't known.
+#[no_mangle]
+pub extern "C" fn smm_session_monitors(s: *const SmmSession, out: *mut SmmRect, max: u32) -> u32 {
+    let Some(s) = session(s) else { return 0 };
+    let f = s.handle.fb.lock().unwrap();
+    let fits = |m: &rfb::Screen| m.w > 0 && m.h > 0 && m.x + m.w <= f.width && m.y + m.h <= f.height;
+    if f.screens.len() < 2 || !f.screens.iter().all(fits) {
+        return 0;
+    }
+    if !out.is_null() {
+        for (i, m) in f.screens.iter().take(max as usize).enumerate() {
+            unsafe { *out.add(i) = SmmRect { x: m.x, y: m.y, width: m.w, height: m.h } };
+        }
+    }
+    f.screens.len() as u32
+}
+
+/// Apple High Performance: every display the Mac has, in its layout order, whether or not
+/// the picture shows it. Writes up to `max` of them to `out` (may be null), the id of the
+/// display the picture shows to `showing` (may be null; 0: all of them, or not known), and
+/// returns how many there are (0 for VNC and RDP).
+#[no_mangle]
+pub extern "C" fn smm_session_displays(s: *const SmmSession, out: *mut SmmDisplay, max: u32, showing: *mut u32) -> u32 {
+    let Some(s) = session(s) else { return 0 };
+    let f = s.handle.fb.lock().unwrap();
+    if let Some(sh) = unsafe { showing.as_mut() } {
+        *sh = f.showing.unwrap_or(0);
+    }
+    if !out.is_null() {
+        for (i, d) in f.displays.iter().take(max as usize).enumerate() {
+            unsafe { *out.add(i) = SmmDisplay { id: d.id, x: d.x, y: d.y, width: d.width, height: d.height } };
+        }
+    }
+    f.displays.len() as u32
+}
+
+/// Apple High Performance: stream display `id` (from [`smm_session_displays`]), or all of
+/// them combined into one picture (0). Ignored by VNC and RDP.
+#[no_mangle]
+pub extern "C" fn smm_session_show_display(s: *const SmmSession, id: u32) {
+    if let Some(s) = session(s) {
+        s.handle.send(Input::ShowDisplay((id != 0).then_some(id)));
+    }
+}
+
 /// Put text on the remote clipboard.
 #[no_mangle]
 pub extern "C" fn smm_session_set_clipboard(s: *const SmmSession, utf8: *const c_char) {

@@ -4,6 +4,7 @@ import SwiftUI
 struct SeeMyMacApp: App {
     @State private var store = ConnectionStore()
     @State private var tailnet = TailnetNode()
+    @State private var sessions = SessionManager()
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -15,10 +16,19 @@ struct SeeMyMacApp: App {
             ConnectionsView()
                 .environment(store)
                 .environment(tailnet)
+                .environment(sessions)
         }
-        // The built-in Tailscale node runs while the app is in front.
+        // Open sessions keep running in the background. The built-in Tailscale node runs
+        // while the app is in front, and in the background while a session is live (it may
+        // be carrying it).
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { tailnet.resume() } else if phase == .background { tailnet.suspend() }
+            if phase == .active {
+                sessions.enterForeground()
+                tailnet.resume()
+            } else if phase == .background {
+                let node = tailnet
+                sessions.enterBackground { node.suspend() }
+            }
         }
     }
 }

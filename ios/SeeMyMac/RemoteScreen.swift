@@ -30,7 +30,7 @@ struct RemoteScreen: UIViewRepresentable {
     }
 
     func updateUIView(_ view: RemoteScreenView, context: Context) {
-        view.scroll.show(size: session.size)
+        view.scroll.show(size: session.size, crop: session.crop)
         view.scroll.setKeyboard(keyboardShown)
         view.scroll.trackpad = trackpad
     }
@@ -69,13 +69,20 @@ final class RemoteScreenView: UIView {
 
     private func followScroll() {
         renderer?.pictureRect = scroll.pictureRect(in: self)
+        renderer?.clipRect = scroll.shownRect(in: self)
     }
 }
 
 final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     private let session: RemoteSession
-    /// Sized in remote pixels, so a point in it is a remote pixel.
+    /// The part of the picture shown (all of it, or one display), sized in remote pixels;
+    /// the zoomed view, which takes the touches.
     private let screen = UIView()
+    /// The whole picture, in `screen`, placed so the part shown lies over it. A point in it
+    /// is a remote pixel.
+    private let canvas = UIView()
+    /// The part of the picture shown, in remote pixels.
+    private var area = CGRect.zero
     private let hardware: HardwareKeys
     private let keys: KeyInputView
     private var imageSize = CGSize.zero
@@ -111,6 +118,8 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
         contentInsetAdjustmentBehavior = .never
         panGestureRecognizer.maximumNumberOfTouches = 1
         addSubview(screen)
+        canvas.isUserInteractionEnabled = false
+        screen.addSubview(canvas)
         addSubview(keys)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
@@ -153,24 +162,36 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Where the picture lies in `view`'s coordinates.
+    /// Where the whole picture lies in `view`'s coordinates (beyond the view, when one
+    /// display is shown).
     func pictureRect(in view: UIView) -> CGRect {
+        imageSize == .zero ? .zero : canvas.convert(canvas.bounds, to: view)
+    }
+
+    /// Where the part of the picture shown lies in `view`'s coordinates; nothing outside
+    /// it is drawn.
+    func shownRect(in view: UIView) -> CGRect {
         imageSize == .zero ? .zero : screen.convert(screen.bounds, to: view)
     }
 
-    /// Size the zoomable area to a picture of `size` remote pixels.
-    func show(size: CGSize) {
-        if size != imageSize {
-            imageSize = size
-            zoomScale = 1
-            screen.frame = CGRect(origin: .zero, size: size)
-            contentSize = size
-            fitZoom()
-            pointer = session.pointerAt
-            placeCursor()
-            viewportChanged?()
-            Log.screen.info("Picture \(Int(size.width))x\(Int(size.height)) in a \(Int(self.bounds.width))x\(Int(self.bounds.height)) view at zoom \(self.zoomScale)")
-        }
+    /// Size the zoomable area to a picture of `size` remote pixels, or to its `crop` part
+    /// (one of the remote computer's displays).
+    func show(size: CGSize, crop: CGRect? = nil) {
+        let whole = CGRect(origin: .zero, size: size)
+        let part = crop.map { $0.intersection(whole) }.flatMap { $0.isEmpty ? nil : $0 } ?? whole
+        guard size != canvas.bounds.size || part != area else { return }
+        area = part
+        imageSize = part.size
+        zoomScale = 1
+        screen.frame = CGRect(origin: .zero, size: part.size)
+        canvas.frame = CGRect(x: -part.minX, y: -part.minY, width: size.width, height: size.height)
+        contentSize = part.size
+        fitZoom()
+        pointer = session.pointerAt
+        if !part.contains(pointer) { pointer = CGPoint(x: part.midX, y: part.midY) }
+        placeCursor()
+        viewportChanged?()
+        Log.screen.info("Picture \(Int(size.width))x\(Int(size.height)), showing \(Int(part.width))x\(Int(part.height)) at \(Int(part.minX)),\(Int(part.minY)) in a \(Int(self.bounds.width))x\(Int(self.bounds.height)) view at zoom \(self.zoomScale)")
     }
 
     func setKeyboard(_ shown: Bool) {
@@ -264,15 +285,15 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
-        session.click(RemoteSession.Button.left, at: g.location(in: screen))
+        session.click(RemoteSession.Button.left, at: g.location(in: canvas))
     }
 
     @objc private func rightTapped(_ g: UITapGestureRecognizer) {
-        session.click(RemoteSession.Button.right, at: g.location(in: screen))
+        session.click(RemoteSession.Button.right, at: g.location(in: canvas))
     }
 
     @objc private func held(_ g: UILongPressGestureRecognizer) {
-        let p = g.location(in: screen)
+        let p = g.location(in: canvas)
         switch g.state {
         case .began:
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -288,7 +309,9 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
         let dy = g.translation(in: self).y
         g.setTranslation(.zero, in: self)
         scrollCarry += dy
-        let p = trackpad ? pointer : g.location(in: screen)
+        // The fingers may be beside the display shown: scroll at its nearest point.
+        let at = g.location(in: canvas)
+        let p = trackpad ? pointer : CGPoint(x: min(max(at.x, area.minX), area.maxX - 1), y: min(max(at.y, area.minY), area.maxY - 1))
         // Natural scrolling: fingers moving down show what is above.
         while scrollCarry >= notch { session.scroll(up: true, at: p); scrollCarry -= notch }
         while scrollCarry <= -notch { session.scroll(up: false, at: p); scrollCarry += notch }
@@ -333,8 +356,8 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
     private func movePointer(by t: CGPoint, gain: CGFloat) {
         guard imageSize.width > 0 else { return }
         let scale = gain / zoomScale
-        pointer.x = min(max(pointer.x + t.x * scale, 0), imageSize.width - 1)
-        pointer.y = min(max(pointer.y + t.y * scale, 0), imageSize.height - 1)
+        pointer.x = min(max(pointer.x + t.x * scale, area.minX), area.maxX - 1)
+        pointer.y = min(max(pointer.y + t.y * scale, area.minY), area.maxY - 1)
         session.move(to: pointer)
         keepPointerInView()
         placeCursor()
@@ -344,14 +367,14 @@ final class ScreenScrollView: UIScrollView, UIScrollViewDelegate, UIGestureRecog
         cursor.isHidden = !trackpad || imageSize == .zero
         guard !cursor.isHidden else { return }
         // In content coordinates, so it scrolls with the picture but keeps its size.
-        cursor.frame.origin = screen.convert(pointer, to: self)
+        cursor.frame.origin = canvas.convert(pointer, to: self)
         bringSubviewToFront(cursor)
     }
 
     /// Scroll a zoomed picture so the pointer stays at least `margin` inside the view.
     private func keepPointerInView() {
         let margin: CGFloat = 44
-        let p = screen.convert(pointer, to: self)
+        let p = canvas.convert(pointer, to: self)
         var offset = contentOffset
         let visible = CGRect(origin: offset, size: bounds.size).insetBy(dx: margin, dy: margin)
         if p.x < visible.minX { offset.x -= visible.minX - p.x }

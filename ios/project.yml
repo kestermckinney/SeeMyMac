@@ -47,6 +47,10 @@ targets:
         NSLocalNetworkUsageDescription: SeeMyMac connects to Macs on your local network to show and control their screens.
         NSBonjourServices:
           - _rfb._tcp
+        # Open sessions keep running in the background, with the audio session active
+        # (AudioSession.swift).
+        UIBackgroundModes:
+          - audio
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.kestermckinney.SeeMyMac

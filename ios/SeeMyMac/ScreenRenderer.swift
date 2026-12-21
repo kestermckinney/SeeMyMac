@@ -33,6 +33,11 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     var pictureRect = CGRect.zero {
         didSet { if pictureRect != oldValue { view.setNeedsDisplay() } }
     }
+    /// The part of the view the picture may be drawn in, in points: where the display shown
+    /// lies, when only one of the remote computer's displays is shown. Empty: no limit.
+    var clipRect = CGRect.zero {
+        didSet { if clipRect != oldValue { view.setNeedsDisplay() } }
+    }
 
     init?(frame: CGRect = .zero) {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -265,16 +270,30 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
             // Points to normalised device coordinates (y up).
             var rect = SIMD4<Float>(Float(pictureRect.minX / b.width * 2 - 1), Float(1 - pictureRect.minY / b.height * 2),
                                     Float(pictureRect.maxX / b.width * 2 - 1), Float(1 - pictureRect.maxY / b.height * 2))
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-            encoder.setFragmentTexture(texture, index: 0)
-            encoder.setFragmentSamplerState(sampler, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            draws += 1
+            if let scissor = scissor(in: b) {
+                encoder.setScissorRect(scissor)
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                encoder.setFragmentTexture(texture, index: 0)
+                encoder.setFragmentSamplerState(sampler, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                draws += 1
+            }
         }
         encoder.endEncoding()
         commands.present(drawable)
         commands.commit()
+    }
+
+    /// `clipRect` (or the whole view) in the drawable's pixels; nil when none of it is in view.
+    private func scissor(in b: CGRect) -> MTLScissorRect? {
+        let drawable = view.drawableSize
+        let (sx, sy) = (drawable.width / b.width, drawable.height / b.height)
+        let clip = clipRect.isEmpty ? b : clipRect.intersection(b)
+        let x0 = max(0, Int((clip.minX * sx).rounded())), y0 = max(0, Int((clip.minY * sy).rounded()))
+        let x1 = min(Int(drawable.width), Int((clip.maxX * sx).rounded())), y1 = min(Int(drawable.height), Int((clip.maxY * sy).rounded()))
+        guard x1 > x0, y1 > y0 else { return nil }
+        return MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
     /// Copy a GPU-decoded picture into `texture`: a plain copy for BGRA, a conversion for YUV.
