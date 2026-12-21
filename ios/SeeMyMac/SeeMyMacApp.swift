@@ -32,7 +32,7 @@ struct SeeMyMacApp: App {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 sessions.enterForeground()
-                tailnet.resume()
+                LaunchTiming.measure("tailnet_resume_duration") { tailnet.resume() }
             } else if phase == .background {
                 let node = tailnet
                 sessions.enterBackground { node.suspend() }
@@ -44,11 +44,12 @@ struct SeeMyMacApp: App {
 @MainActor
 enum LaunchTiming {
     private static let logger = Logger(subsystem: Log.subsystem, category: "launch")
+    private static let enabled = ProcessInfo.processInfo.environment["SEEMYMAC_LAUNCH_TIMING"] == "1"
     private static var start: ContinuousClock.Instant?
     private static var listAppeared = false
 
     static func begin(at entry: ContinuousClock.Instant) {
-        guard ProcessInfo.processInfo.environment["SEEMYMAC_LAUNCH_TIMING"] == "1" else { return }
+        guard enabled else { return }
         start = entry
         emit("entry", elapsed: .zero)
     }
@@ -72,6 +73,14 @@ enum LaunchTiming {
         guard start != nil, listAppeared else { return }
         mark("interactive_list_active_proxy")
         start = nil
+    }
+
+    static func measure<T>(_ event: String, _ work: () -> T) -> T {
+        guard enabled else { return work() }
+        let begin = ContinuousClock.now
+        let result = work()
+        emit(event, elapsed: begin.duration(to: .now))
+        return result
     }
 
     private static func emit(_ event: String, elapsed: Duration) {

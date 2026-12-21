@@ -37,8 +37,9 @@ extension Connection {
     // Connections saved before a field existed load with its default.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = Connection()
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? d.id
+        let savedID = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let d = Connection(id: savedID)
+        id = savedID
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? d.name
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? d.host
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? d.port
@@ -62,8 +63,12 @@ final class ConnectionStore {
     private(set) var connections: [Connection] = []
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.key),
-           let saved = try? JSONDecoder().decode([Connection].self, from: data) {
+        let data = LaunchTiming.measure("store_read_duration") {
+            UserDefaults.standard.data(forKey: Self.key)
+        }
+        if let data, let saved = LaunchTiming.measure("store_decode_duration", {
+            try? JSONDecoder().decode([Connection].self, from: data)
+        }) {
             connections = saved
         }
     }
