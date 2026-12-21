@@ -15,10 +15,9 @@ struct SessionView: View {
     @AppStorage("showStats") private var showStats = false
     @State private var askingPassword = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    /// Landscape on a phone: the Mac's screen gets the whole display.
+    /// Landscape on a phone: the Mac's screen gets the whole display, with only a keyboard
+    /// button over it. Going back and the options are in portrait.
     private var fullScreen: Bool { verticalSizeClass == .compact }
-    /// Full screen: the navigation bar was brought back with the floating button.
-    @State private var controlsShown = false
     @State private var password = ""
 
     var body: some View {
@@ -37,18 +36,22 @@ struct SessionView: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            if fullScreen, !controlsShown {
-                Button("Show Controls", systemImage: "chevron.down.circle.fill") { controlsShown = true }
-                    .labelStyle(.iconOnly)
-                    .font(.title2)
-                    .foregroundStyle(.white.opacity(0.8), .black.opacity(0.4))
-                    .padding(8)
+            if fullScreen, case .connected = session.phase {
+                Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
+                       systemImage: keyboardShown ? "keyboard.chevron.compact.down.fill" : "keyboard.fill") {
+                    keyboardShown.toggle()
+                }
+                .labelStyle(.iconOnly)
+                .font(.title3)
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.45), in: Circle())
+                .padding(8)
             }
         }
-        .toolbar(fullScreen && !controlsShown ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(fullScreen ? .hidden : .automatic, for: .navigationBar)
         .statusBarHidden(fullScreen)
         .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
-        .onChange(of: fullScreen) { controlsShown = false }
         .navigationTitle(connection.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
@@ -68,9 +71,6 @@ struct SessionView: View {
                     }
                 } label: {
                     Label("Options", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
-                }
-                if fullScreen {
-                    Button("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") { controlsShown = false }
                 }
                 Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
                        systemImage: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") {

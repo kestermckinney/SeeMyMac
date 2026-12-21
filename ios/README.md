@@ -114,7 +114,8 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
   simulator against `tools/rdp-test-server`: the picture, clicks, typed keys and both
   clipboard directions. Not yet: shared folders, printers, smart cards, RD Gateway,
   RemoteApp, and following the phone's rotation.
-- Landscape on a phone: full screen, with the controls behind a small button.
+- Landscape on a phone: full screen, with only a keyboard button (top right). Going back
+  and the pointer and other options are in portrait.
 - Each new picture is drawn at once, and the display link runs at up to 120 Hz.
 - Options → Show Stats overlays the decoder, pictures per second, decode time and lag.
 
