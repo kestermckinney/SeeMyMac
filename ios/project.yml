@@ -50,6 +50,8 @@ targets:
         DEVELOPMENT_TEAM: 2PY624KHXH
         CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1"
+        # The desktop icon, rendered by make-icon.sh into SeeMyMac/Assets.xcassets.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: false
         # The Rust core is built for Apple-silicon simulators only (build-core.sh).
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64

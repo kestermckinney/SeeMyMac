@@ -12,6 +12,7 @@ ios/
   project.yml      XcodeGen spec (the .xcodeproj is generated, not checked in)
   build-core.sh    builds core for device + simulator into build/SeeMyMacCore.xcframework
   generate.sh      build-core.sh, then xcodegen
+  make-icon.sh     renders assets/icons/seemac.svg as the app icon (in SeeMyMac/Assets.xcassets)
 ```
 
 ## Build
@@ -33,6 +34,9 @@ build the core with `ios/generate.sh` (without `--debug`). The simulator build i
 Apple silicon only.
 
 Test the C interface with `cargo test -p seemymac_ffi`.
+
+The app icon is the desktop icon with square corners (iOS rounds them). After changing
+`assets/icons/seemac.svg`, run `ios/make-icon.sh` and commit the new `AppIcon.png`.
 
 ## Status: milestone 1 (VNC / Screen Sharing)
 
