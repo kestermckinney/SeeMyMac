@@ -44,7 +44,9 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
 
 ## Status: milestone 1 (VNC / Screen Sharing)
 
-- Saved Macs (UserDefaults), with passwords in the Keychain
+- Saved Macs (UserDefaults), with passwords in the Keychain. Delete one with Delete Connection
+  in its Edit sheet, Delete in its long-press menu, or a swipe to the left; each closes its
+  session and removes its password.
 - Connect over VNC with Apple authentication, and ask for the password again when it is rejected
 - Show the screen with Metal and pinch to zoom. Each update copies only the areas the Mac
   changed into one texture (rfb.rs records them when the iPhone app asks). The view is the

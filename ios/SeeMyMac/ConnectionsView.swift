@@ -10,6 +10,8 @@ struct ConnectionsView: View {
     @Environment(TailnetNode.self) private var tailnet
     @State private var showingTailscale = false
     @State private var editing: Connection?
+    /// A saved computer to delete once confirmed (from its long-press menu).
+    @State private var deleting: Connection?
     @State private var browser = MacBrowser()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showing = false
@@ -66,6 +68,7 @@ struct ConnectionsView: View {
                                 Button("Disconnect", systemImage: "xmark.circle", role: .destructive) { sessions.close(c.id) }
                             }
                             Button("Edit", systemImage: "pencil") { editing = c }
+                            Button("Delete", systemImage: "trash", role: .destructive) { deleting = c }
                         }
                     }
                     .onDelete { offsets in
@@ -152,6 +155,18 @@ struct ConnectionsView: View {
                 }
             }
             .sheet(item: $editing) { EditConnectionView(connection: $0) }
+            .confirmationDialog("Delete \(deleting?.title ?? "")?", isPresented: Binding(
+                get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    if let c = deleting {
+                        sessions.close(c.id)
+                        store.delete(c.id)
+                    }
+                    deleting = nil
+                }
+            } message: {
+                Text("Its saved password is deleted too.")
+            }
             .sheet(isPresented: $showingTailscale) { TailscaleView() }
             // Browse only while the list is on screen and the app is in front.
             .onAppear { showing = true; browser.start() }
@@ -185,9 +200,11 @@ struct SessionBadge: View {
 
 struct EditConnectionView: View {
     @Environment(ConnectionStore.self) private var store
+    @Environment(SessionManager.self) private var sessions
     @Environment(\.dismiss) private var dismiss
     @State var connection: Connection
     @State private var password = ""
+    @State private var confirmingDelete = false
 
     var body: some View {
         NavigationStack {
@@ -235,6 +252,22 @@ struct EditConnectionView: View {
                 } footer: {
                     Text("Text copied on the remote computer can be pasted on this iPhone, and text copied here is sent to it when you connect or return to SeeMyMac. iOS may ask you to allow pasting.")
                 }
+                // Saved computers only: a new one is simply not saved.
+                if store.isSaved(connection.id) {
+                    Section {
+                        Button("Delete Connection", role: .destructive) { confirmingDelete = true }
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .confirmationDialog("Delete \(connection.title)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+                Button("Delete", role: .destructive) {
+                    sessions.close(connection.id)
+                    store.delete(connection.id)
+                    dismiss()
+                }
+            } message: {
+                Text("Its saved password is deleted too.")
             }
             .navigationTitle(connection.host.isEmpty ? "New Connection" : connection.title)
             .navigationBarTitleDisplayMode(.inline)

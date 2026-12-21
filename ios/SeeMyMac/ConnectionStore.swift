@@ -84,6 +84,16 @@ final class ConnectionStore {
         persist()
     }
 
+    /// Forget a saved connection and its password.
+    func delete(_ id: UUID) {
+        guard let i = connections.firstIndex(where: { $0.id == id }) else { return }
+        delete(at: IndexSet(integer: i))
+    }
+
+    func isSaved(_ id: UUID) -> Bool {
+        connections.contains { $0.id == id }
+    }
+
     private func persist() {
         if let data = try? JSONEncoder().encode(connections) {
             UserDefaults.standard.set(data, forKey: Self.key)
