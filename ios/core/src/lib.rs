@@ -15,7 +15,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::ptr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A running connection. Opaque to C.
 pub struct SmmSession {
@@ -238,7 +238,9 @@ pub extern "C" fn smm_session_upload(
     ctx: *mut c_void,
 ) -> SmmFrameInfo {
     let (Some(s), Some(sink)) = (session(s), sink) else { return SmmFrameInfo::default() };
+    let requested = see_my_mac::session_timing::enabled().then(Instant::now);
     let mut f = s.handle.fb.lock().unwrap();
+    let acquired = requested.map(|_| Instant::now());
     let info = SmmFrameInfo { width: f.width, height: f.height, version: f.version };
     if f.width != width || f.height != height || f.bgra.len() != (width as usize) * (height as usize) * 4 {
         return info;
@@ -247,6 +249,7 @@ pub extern "C" fn smm_session_upload(
     let whole = everything || (dirty.is_empty() && f.version != since_version);
     let rects = if whole { vec![rfb::Screen { x: 0, y: 0, w: width, h: height }] } else { dirty };
     let stride = width as usize * 4;
+    let mut bytes = 0;
     for r in rects {
         // Clip, in case a rectangle predates a resize.
         let (x, y) = (r.x.min(width), r.y.min(height));
@@ -256,6 +259,16 @@ pub extern "C" fn smm_session_upload(
         }
         let at = y as usize * stride + x as usize * 4;
         unsafe { sink(ctx, SmmRect { x, y, width: w, height: h }, f.bgra.as_ptr().add(at), stride) };
+        if acquired.is_some() {
+            bytes += w as usize * h as usize * 4;
+        }
+    }
+    let published = f.published;
+    if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, f.timing.as_mut()) {
+        timing.copied(bytes, acquired.duration_since(requested), acquired.elapsed());
+        if bytes > 0 {
+            timing.handoff(info.version, published);
+        }
     }
     info
 }
@@ -267,7 +280,12 @@ pub extern "C" fn smm_session_upload(
 #[no_mangle]
 pub extern "C" fn smm_session_copy_hardware_frame(s: *const SmmSession, since_version: u64, info: *mut SmmFrameInfo) -> *mut c_void {
     let Some(s) = session(s) else { return ptr::null_mut() };
-    let f = s.handle.fb.lock().unwrap();
+    #[cfg(target_os = "ios")]
+    let requested = see_my_mac::session_timing::enabled().then(Instant::now);
+    #[allow(unused_mut)]
+    let mut f = s.handle.fb.lock().unwrap();
+    #[cfg(target_os = "ios")]
+    let acquired = requested.map(|_| Instant::now());
     if f.version == since_version {
         return ptr::null_mut();
     }
@@ -276,7 +294,13 @@ pub extern "C" fn smm_session_copy_hardware_frame(s: *const SmmSession, since_ve
         if let Some(i) = unsafe { info.as_mut() } {
             *i = SmmFrameInfo { width: f.width, height: f.height, version: f.version };
         }
-        return frame.clone().into_raw();
+        let raw = frame.clone().into_raw();
+        let (version, published) = (f.version, f.published);
+        if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, f.timing.as_mut()) {
+            timing.copied(0, acquired.duration_since(requested), acquired.elapsed());
+            timing.handoff(version, published);
+        }
+        return raw;
     }
     let _ = info;
     ptr::null_mut()
@@ -327,6 +351,23 @@ pub extern "C" fn smm_session_stats(s: *const SmmSession) -> SmmStats {
         decode_ms_max: if fresh { st.decode_ms_max } else { 0.0 },
         behind_ms: if fresh { st.behind_ms } else { 0.0 },
         dropped: st.dropped,
+    }
+}
+
+/// Record a new submitted Metal frame version or report the last interval's draw count.
+#[no_mangle]
+pub extern "C" fn smm_session_trace_frame(s: *const SmmSession, version: u64, report: bool, draws: u64) {
+    let Some(s) = session(s) else { return };
+    if !see_my_mac::session_timing::enabled() {
+        return;
+    }
+    let mut f = s.handle.fb.lock().unwrap();
+    let decode_ms = report.then(|| f.timing_decode_ms()).flatten();
+    if let Some(timing) = f.timing.as_mut() {
+        timing.mobile_submission(version);
+        if report {
+            timing.report(decode_ms, Some(draws));
+        }
     }
 }
 

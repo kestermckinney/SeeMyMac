@@ -23,6 +23,7 @@ final class RemoteSession {
     /// Pictures the screen actually drew per second over the last second.
     private(set) var shownPerSecond = 0.0
     @ObservationIgnored private var statsAt = Date()
+    @ObservationIgnored private var tracedVersion: UInt64 = 0
 
     /// The view drawing the picture, while the session's screen is showing; it is fed on
     /// each tick. Without one (back at the list) the display link only drains events, so it
@@ -187,6 +188,8 @@ final class RemoteSession {
         size = .zero
         lastPointer = nil
         renderer?.reset()
+        statsAt = Date()
+        tracedVersion = 0
         let port = UInt16(clamping: port)
         switch kind {
         case .highPerformance: raw = smm_hp_connect(host, port, username, password)
@@ -410,12 +413,20 @@ final class RemoteSession {
         if elapsed >= 1 {
             statsAt = Date()
             stats = smm_session_stats(raw)
-            shownPerSecond = Double(renderer?.takeDraws() ?? 0) / elapsed
+            let draws = renderer?.takeDraws() ?? 0
+            shownPerSecond = Double(draws) / elapsed
+            if ScreenRenderer.traceFrames {
+                smm_session_trace_frame(raw, 0, true, UInt64(draws))
+            }
             refreshDisplays()
         }
         poll()
         if let renderer {
             let now = renderer.update(from: raw)
+            if ScreenRenderer.traceFrames, renderer.submittedVersion != tracedVersion {
+                tracedVersion = renderer.submittedVersion
+                smm_session_trace_frame(raw, tracedVersion, false, 0)
+            }
             if now != size {
                 size = now
                 refreshDisplays()

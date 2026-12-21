@@ -158,6 +158,36 @@ fn launch_timing_schedules_each_frame_milestone_once(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn vnc_frame_after_retry_can_reuse_the_first_version(cx: &mut TestAppContext) {
+    let _ = env_logger::builder().is_test(true).try_init();
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| app.settings.check_updates = false);
+    open_and_login(cx, &view, "c1");
+    let picture_ready = |app: &App| {
+        let session = &app.sessions["c1"];
+        session.status == Status::Connected && !session.tiles.is_empty()
+            && session.handle.as_ref().is_some_and(|h| h.fb.lock().unwrap().bgra.get(2) == Some(&255))
+    };
+    tick_until(cx, &view, "first picture", picture_ready);
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    let previous = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.clone());
+
+    let (port, _input) = fake_mac(24, 20, false);
+    view.update(cx, |app, cx| {
+        app.store.get_mut("c1").unwrap().port = port.to_string();
+        app.retry_session("c1", cx);
+    });
+    tick_until(cx, &view, "new picture after retry", |app| {
+        picture_ready(app) && !std::sync::Arc::ptr_eq(&previous, &app.sessions["c1"].tiles[0].image)
+    });
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+}
+
 fn tick_until(cx: &mut VisualTestContext, view: &gpui::Entity<App>, what: &str, ok: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {

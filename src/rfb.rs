@@ -63,8 +63,9 @@ pub struct Framebuffer {
     /// Size of the coordinate space input is sent in, when it differs from the
     /// framebuffer (Apple High Performance scales the desktop). (0, 0) = same.
     pub logical: (u32, u32),
-    /// When the current picture arrived (Apple High Performance), for latency logs.
+    /// When the current decoded picture was published, for latency diagnostics.
     pub published: Option<Instant>,
+    pub timing: Option<Box<crate::session_timing::FrameTiming>>,
     /// Apple High Performance: the Mac's screen is 5K or larger, so the picture was
     /// halved for display (and decoding it is expensive).
     pub halved: bool,
@@ -200,7 +201,23 @@ pub struct RemoteDisplay {
 }
 
 impl Framebuffer {
+    pub(crate) fn record_decoded(&mut self, processing: Option<Duration>) {
+        if let Some(timing) = self.timing.as_mut() {
+            self.published = Some(Instant::now());
+            timing.decoded(processing);
+        }
+    }
+
+    pub fn timing_decode_ms(&self) -> Option<f32> {
+        self.stats.at.filter(|t| t.elapsed() < Duration::from_millis(2500))
+            .filter(|_| self.stats.pictures_per_sec > 0.0)
+            .map(|_| self.stats.decode_ms)
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
+        if self.timing.is_some() {
+            self.published = None;
+        }
         self.width = w;
         self.height = h;
         self.bgra = vec![0; (w as usize) * (h as usize) * 4];
@@ -421,7 +438,8 @@ impl Drop for Handle {
 pub fn connect(cfg: Config) -> Handle {
     let (ev_tx, ev_rx) = channel();
     let (in_tx, in_rx) = channel();
-    let fb = Arc::new(Mutex::new(Framebuffer::default()));
+    let timing = crate::session_timing::attempt("vnc").map(|attempt| attempt.stream(0));
+    let fb = Arc::new(Mutex::new(Framebuffer { timing, ..Framebuffer::default() }));
     let socket: Closer = Arc::new(Mutex::new(None));
     let handle = Handle::from_parts(ev_rx, fb.clone(), in_tx, socket.clone());
 
@@ -459,6 +477,9 @@ fn run(
     stream.set_read_timeout(None).ok();
     {
         let mut f = fb.lock().unwrap();
+        if let Some(timing) = f.timing.as_mut() {
+            timing.authenticated();
+        }
         f.resize(init.width, init.height);
         f.name = init.name.clone();
     }
@@ -863,7 +884,7 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
                 bail!("raw rectangle too large");
             }
             let data = read_exact_n(r, (w * h * 4) as usize)?;
-            fb.lock().unwrap().put_raw(x, y, w, h, &data)?;
+            write_rect(fb, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &data))?;
         }
         ENC_ZRLE => {
             let n = rd_u32(r)? as usize;
@@ -872,12 +893,12 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
             }
             let compressed = read_exact_n(r, n)?;
             let pixels = zrle.decode(&compressed, w, h)?;
-            fb.lock().unwrap().put_raw(x, y, w, h, &pixels)?;
+            write_rect(fb, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &pixels))?;
         }
         ENC_COPYRECT => {
             let sx = rd_u16(r)? as u32;
             let sy = rd_u16(r)? as u32;
-            fb.lock().unwrap().copy_rect(sx, sy, x, y, w, h)?;
+            write_rect(fb, w as usize * h as usize * 8, |f| f.copy_rect(sx, sy, x, y, w, h))?;
         }
         ENC_DESKTOP_SIZE => {
             check_size(w, h)?;
@@ -915,6 +936,20 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
             }
         }
         other => bail!("server used unsupported encoding {other}"),
+    }
+    Ok(())
+}
+
+fn write_rect(fb: &Mutex<Framebuffer>, bytes: usize, write: impl FnOnce(&mut Framebuffer) -> Result<()>) -> Result<()> {
+    let requested = crate::session_timing::enabled().then(Instant::now);
+    let mut frame = fb.lock().unwrap();
+    let acquired = requested.map(|_| Instant::now());
+    write(&mut frame)?;
+    if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, frame.timing.as_mut()) {
+        timing.copied(bytes, acquired.duration_since(requested), acquired.elapsed());
+        if bytes > 0 {
+            frame.record_decoded(None);
+        }
     }
     Ok(())
 }

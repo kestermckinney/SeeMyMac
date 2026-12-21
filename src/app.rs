@@ -557,6 +557,9 @@ impl App {
         };
         s.handle = None;
         s.retry_at = None;
+        s.seen_version = 0;
+        s.seen_stream2 = 0;
+        s.seen_mon = None;
         if !conn.proto.is_implemented() {
             s.status = Status::Failed(format!("{} connections are not supported in this build.", conn.proto.label()));
             return;
@@ -637,6 +640,26 @@ impl App {
         }
         self.start_connect(id);
         cx.notify();
+    }
+
+    pub(crate) fn trace_screen_frame(&self, window: &Window) {
+        let Some(s) = self.active_session().filter(|s| s.status == Status::Connected && !s.tiles.is_empty()) else { return };
+        let Some(h) = &s.handle else { return };
+        for (stream, fb) in std::iter::once(&h.fb).chain(h.fb2.as_ref()).enumerate() {
+            if s.streams[0].is_some() && !s.tiles.iter().any(|tile| tile.monitor == stream) {
+                continue;
+            }
+            let version = if stream == 0 { s.seen_version } else { s.seen_stream2 };
+            let scheduled = fb.lock().unwrap().timing.as_mut().is_some_and(|timing| timing.schedule(version));
+            if scheduled {
+                let fb = fb.clone();
+                window.on_next_frame(move |_, _| {
+                    if let Some(timing) = fb.lock().unwrap().timing.as_mut() {
+                        timing.presented(version, "first_desktop_frame_proxy");
+                    }
+                });
+            }
+        }
     }
 
     pub fn active_session(&self) -> Option<&Session> {
@@ -882,8 +905,10 @@ impl App {
             } else if due && (version != s.seen_version || s.seen_mon != Some(eff_mon) || s.tiles.is_empty()) {
                 let t0 = Instant::now();
                 let arrived;
-                let tiles = {
-                    let f = h.fb.lock().unwrap();
+                let trace = crate::session_timing::enabled();
+                let (tiles, copied_version) = {
+                    let mut f = h.fb.lock().unwrap();
+                    let acquired = trace.then(Instant::now);
                     arrived = f.published;
                     s.size = (f.width, f.height);
                     let n = f.screens.len();
@@ -895,14 +920,24 @@ impl App {
                     };
                     s.offset = rects.first().map_or((0, 0), |(_, r)| (r.x as u16, r.y as u16));
                     s.origins = rects.iter().map(|(m, r)| (*m, r.x as u16, r.y as u16)).collect();
-                    if f.bgra.len() < (f.width * f.height * 4) as usize {
+                    let tiles = if f.bgra.len() < (f.width * f.height * 4) as usize {
                         vec![] // nothing received yet
                     } else {
                         rects
                             .into_iter()
                             .filter_map(|(monitor, r)| make_image(r.w, r.h, f.crop(r)).map(|image| Tile { image, size: (r.w, r.h), monitor, resolution: (r.w, r.h) }))
                             .collect::<Vec<_>>()
+                    };
+                    let published = f.published;
+                    let copied_version = f.version;
+                    if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
+                        let bytes = tiles.iter().map(|tile| tile.size.0 as usize * tile.size.1 as usize * 4).sum();
+                        timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
+                        if !tiles.is_empty() {
+                            timing.handoff(copied_version, published);
+                        }
                     }
+                    (tiles, copied_version)
                 };
                 retired.extend(std::mem::replace(&mut s.tiles, tiles).into_iter().map(|t| t.image));
                 if let (Some(a), Some(i)) = (arrived, self.last_input) {
@@ -910,10 +945,21 @@ impl App {
                         log::debug!("UI: picture ready to draw {} ms after it arrived (copy took {} ms)", a.elapsed().as_millis(), t0.elapsed().as_millis());
                     }
                 }
-                s.seen_version = version;
+                s.seen_version = copied_version;
                 s.seen_mon = Some(eff_mon);
                 s.last_build = Instant::now();
                 changed = true;
+            }
+            if crate::session_timing::enabled() {
+                if let Some(h) = &s.handle {
+                    for fb in std::iter::once(&h.fb).chain(h.fb2.as_ref()) {
+                        let mut f = fb.lock().unwrap();
+                        let decode_ms = f.timing_decode_ms();
+                        if let Some(timing) = f.timing.as_mut() {
+                            timing.report(decode_ms, None);
+                        }
+                    }
+                }
             }
             for image in retired {
                 cx.drop_image(image, Some(window));
@@ -2426,6 +2472,7 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
             let t0 = Instant::now();
             let (frame, arrived) = {
                 let mut f = fb.lock().unwrap();
+                let acquired = f.timing.as_ref().map(|_| Instant::now());
                 let seen = if stream == 0 { &mut s.seen_version } else { &mut s.seen_stream2 };
                 if f.version == *seen {
                     continue;
@@ -2435,7 +2482,17 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
                 let bgra = if f.whole_frames { std::mem::take(&mut f.bgra) } else { f.crop(f.monitor_rect(usize::MAX)) };
                 let resolution = f.displays.iter().find(|d| Some(d.id) == f.showing).map_or((w, ht), |d| (d.width, d.height));
                 let ok = w > 0 && bgra.len() == (w * ht * 4) as usize;
-                (ok.then(|| make_image(w, ht, bgra).map(|image| Tile { image, size: (w, ht), monitor: stream, resolution })).flatten(), f.published)
+                let bytes = if f.whole_frames { 0 } else { bgra.len() };
+                let frame = ok.then(|| make_image(w, ht, bgra).map(|image| Tile { image, size: (w, ht), monitor: stream, resolution })).flatten();
+                let published = f.published;
+                let version = f.version;
+                if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
+                    timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
+                    if frame.is_some() {
+                        timing.handoff(version, published);
+                    }
+                }
+                (frame, published)
             };
             let Some(tile) = frame else { continue };
             if stream == 0 {

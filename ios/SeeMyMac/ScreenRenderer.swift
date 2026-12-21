@@ -27,6 +27,9 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     private var onGPU = false
     /// Pictures drawn since `takeDraws`, for the stats overlay.
     private var draws = 0
+    static let traceFrames = ProcessInfo.processInfo.environment["SEEMYMAC_SESSION_TIMING"] == "1"
+    private var textureVersion: UInt64 = 0
+    private(set) var submittedVersion: UInt64 = 0
 
     /// Where the picture lies in the view, in points. Set by the scroll view as it zooms
     /// and scrolls.
@@ -99,6 +102,9 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         pendingFrame = nil
         onGPU = false
         version = 0
+        textureVersion = 0
+        submittedVersion = 0
+        draws = 0
         view.setNeedsDisplay()
     }
 
@@ -137,6 +143,7 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
                 if got.version != version {
                     if version == 0 { Log.screen.info("First picture: \(got.width)x\(got.height), version \(got.version)") }
                     version = got.version
+                    if Self.traceFrames { textureVersion = got.version }
                     // Now, not at the next screen refresh: one refresh less of delay.
                     view.draw()
                 }
@@ -254,6 +261,7 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         if let frame = pendingFrame, let texture, frame.width == texture.width, frame.height == texture.height {
             if copyIn(frame, to: texture, commands) {
                 mipsStale = true
+                if Self.traceFrames { textureVersion = version }
                 // The decoder may reuse the picture's memory once released: keep it until the copy is done.
                 commands.addCompletedHandler { _ in _ = frame }
             }
@@ -266,6 +274,7 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         }
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         let b = view.bounds
+        var drewPicture = false
         if let texture, !pictureRect.isEmpty, b.width > 0, b.height > 0 {
             // Points to normalised device coordinates (y up).
             var rect = SIMD4<Float>(Float(pictureRect.minX / b.width * 2 - 1), Float(1 - pictureRect.minY / b.height * 2),
@@ -278,11 +287,13 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
                 encoder.setFragmentSamplerState(sampler, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 draws += 1
+                drewPicture = true
             }
         }
         encoder.endEncoding()
         commands.present(drawable)
         commands.commit()
+        if Self.traceFrames, drewPicture { submittedVersion = textureVersion }
     }
 
     /// `clipRect` (or the whole view) in the drawable's pixels; nil when none of it is in view.

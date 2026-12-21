@@ -112,7 +112,9 @@ impl Config {
 pub fn connect(cfg: Config) -> Handle {
     let (ev_tx, ev_rx) = channel();
     let (in_tx, in_rx) = channel();
-    let fb = Arc::new(Mutex::new(Framebuffer::default()));
+    let timing = crate::session_timing::attempt("rdp").map(|attempt| attempt.stream(0));
+    let trace = timing.is_some();
+    let fb = Arc::new(Mutex::new(Framebuffer { timing, ..Framebuffer::default() }));
     let closer: Closer = Arc::new(Mutex::new(None));
     let handle = Handle::from_parts(ev_rx, fb.clone(), in_tx, closer.clone());
     std::thread::Builder::new()
@@ -123,7 +125,7 @@ pub fn connect(cfg: Config) -> Handle {
                 let st = stopping.clone();
                 *closer.lock().unwrap() = Some(Box::new(move || st.store(true, Ordering::SeqCst)));
             }
-            let result = run(&cfg, &fb, &stopping, in_rx, &ev_tx);
+            let result = run(&cfg, &fb, trace, &stopping, in_rx, &ev_tx);
             let event = if stopping.load(Ordering::SeqCst) {
                 Event::Disconnected(None)
             } else {
@@ -488,7 +490,7 @@ fn sign_in_error(host: &str, e: &connector::ConnectorError) -> anyhow::Error {
     }
 }
 
-fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, inputs: Receiver<Input>, ev: &Sender<Event>) -> Result<Option<String>> {
+fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, trace: bool, stopping: &Arc<AtomicBool>, inputs: Receiver<Input>, ev: &Sender<Event>) -> Result<Option<String>> {
     let (clip_tx, clip_rx) = channel::<ClipboardMessage>();
     let clip_state = Arc::new(Mutex::new(ClipState { download_dir: cfg.download_dir.clone(), ..ClipState::default() }));
 
@@ -517,6 +519,9 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
         let mut image = DecodedImage::new(PixelFormat::BgrA32, res.desktop_size.width, res.desktop_size.height);
         {
             let mut f = fb.lock().unwrap();
+            if let Some(timing) = f.timing.as_mut() {
+                timing.authenticated();
+            }
             f.resize(w, h);
             f.bgra = vec![0; (w * h * 4) as usize];
             f.name = cfg.host.clone();
@@ -670,6 +675,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
                 redirect = Some(Box::new(p));
                 continue 'session;
             }
+            let processing = trace.then(Instant::now);
             let outs = match stage_.process(&mut image, action, &payload, framed.last_read_at()) {
                 Ok(o) => o,
                 // GNOME Remote Desktop sends on dynamic channels the client declined (telemetry,
@@ -680,6 +686,14 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
                 }
                 Err(e) => return Err(anyhow!("session error: {e}")),
             };
+            if let Some(start) = processing {
+                if outs.iter().any(|out| matches!(out, ActiveStageOutput::GraphicsUpdate(_))) {
+                    let elapsed = start.elapsed();
+                    if let Some(timing) = fb.lock().unwrap().timing.as_mut() {
+                        timing.decoded(Some(elapsed));
+                    }
+                }
+            }
             for out in outs {
                 match out {
                     ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).context("write to the server")?,
@@ -949,7 +963,9 @@ fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Optio
     *dirty = None;
     *last = Instant::now();
     let (w, h) = (u32::from(image.width()), u32::from(image.height()));
+    let requested = crate::session_timing::enabled().then(Instant::now);
     let mut f = fb.lock().unwrap();
+    let acquired = requested.map(|_| Instant::now());
     if f.width != w || f.height != h || f.bgra.len() != (w * h * 4) as usize {
         return; // a resize is in flight; the next update repaints everything
     }
@@ -965,6 +981,10 @@ fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Optio
     }
     f.mark(Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 });
     f.version += 1;
+    if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, f.timing.as_mut()) {
+        timing.copied(((r - l + 1) * (b - t + 1) * 4) as usize, acquired.duration_since(requested), acquired.elapsed());
+        f.published = Some(Instant::now());
+    }
     f.wake();
 }
 

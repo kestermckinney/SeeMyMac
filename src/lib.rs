@@ -16,6 +16,7 @@ pub mod rdp_rail;
 #[cfg(target_os = "linux")]
 pub mod rdp_scard;
 pub mod rfb;
+pub mod session_timing;
 pub mod state;
 pub mod tailnet;
 pub mod vault;

@@ -104,6 +104,8 @@ typedef struct {
 
 // How the picture kept up over the last second or so; older than 2.5 s counts as idle.
 SmmStats smm_session_stats(const SmmSession *session);
+// Report a submitted Metal version (0 when absent) or an interval's renderer draw count.
+void smm_session_trace_frame(const SmmSession *session, uint64_t version, bool report, uint64_t draws);
 
 // buttons: bit 0 left, 1 middle, 2 right, 3/4 scroll up/down, 5/6 scroll left/right.
 void smm_session_pointer(const SmmSession *session, uint16_t x, uint16_t y, uint8_t buttons);

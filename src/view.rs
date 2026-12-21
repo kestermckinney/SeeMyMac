@@ -1449,6 +1449,9 @@ impl Render for App {
             s.set(capture);
         }
         let content = self.remote_content(cx);
+        if crate::session_timing::enabled() {
+            self.trace_screen_frame(window);
+        }
 
         let area = div()
             .id("remote")
