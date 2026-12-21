@@ -10,10 +10,44 @@ import SeeMyMacCore
 final class ScreenRenderer: NSObject, MTKViewDelegate {
     let view: MTKView
     private let queue: MTLCommandQueue
-    private let pipeline: MTLRenderPipelineState
-    /// Converts a YUV picture to BGRA while drawing it into `texture`.
-    private let convertPipeline: MTLRenderPipelineState
-    private let sampler: MTLSamplerState
+    private let pipelineCache: PipelineCache
+    private static let defaultCache = MTLCreateSystemDefaultDevice().map { PipelineCache(device: $0) }
+
+    private struct Pipelines: Sendable {
+        let screen: MTLRenderPipelineState
+        let convert: MTLRenderPipelineState
+        let sampler: MTLSamplerState
+    }
+
+    /// One cache for the renderer's Metal device. Preparation owns no session or view.
+    @MainActor
+    private final class PipelineCache {
+        let device: MTLDevice
+        private(set) var pipelines: Pipelines?
+        private var preparing = false
+
+        init(device: MTLDevice) {
+            self.device = device
+        }
+
+        func prepare() {
+            guard pipelines == nil, !preparing else { return }
+            preparing = true
+            let device = device
+            let build = Task.detached(priority: .userInitiated) {
+                ScreenRenderer.makePipelines(device: device)
+            }
+            Task {
+                pipelines = await build.value
+                preparing = false
+            }
+        }
+    }
+
+    static func prepare() {
+        defaultCache?.prepare()
+    }
+
     private var texture: MTLTexture?
     private var version: UInt64 = 0
     /// The texture changed since its smaller mipmap levels were made.
@@ -42,11 +76,9 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         didSet { if clipRect != oldValue { view.setNeedsDisplay() } }
     }
 
-    init?(frame: CGRect = .zero) {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue(),
-              let library = try? device.makeLibrary(source: Self.shaders, options: nil) else {
-            Log.screen.error("Metal setup failed: no device, queue or shaders")
+    private nonisolated static func makePipelines(device: MTLDevice) -> Pipelines? {
+        guard let library = try? device.makeLibrary(source: shaders, options: nil) else {
+            Log.screen.error("Metal setup failed: could not compile shaders")
             return nil
         }
         let desc = MTLRenderPipelineDescriptor()
@@ -70,12 +102,19 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
             Log.screen.error("Metal setup failed: no pipeline or sampler")
             return nil
         }
-        self.queue = queue
-        self.pipeline = pipeline
-        self.convertPipeline = convertPipeline
-        self.sampler = sampler
+        return Pipelines(screen: pipeline, convert: convertPipeline, sampler: sampler)
+    }
 
-        view = MTKView(frame: frame, device: device)
+    init?(frame: CGRect = .zero) {
+        guard let cache = Self.defaultCache, let queue = cache.device.makeCommandQueue() else {
+            Log.screen.error("Metal setup failed: no device or command queue")
+            return nil
+        }
+        self.queue = queue
+        self.pipelineCache = cache
+        cache.prepare()
+
+        view = MTKView(frame: frame, device: cache.device)
         super.init()
         view.colorPixelFormat = .bgra8Unorm
         // The Mac's pixels are sRGB, as they were drawn there.
@@ -111,6 +150,7 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     /// Copy in what changed in the session's picture. Returns the picture's size (zero
     /// before the first one).
     func update(from session: OpaquePointer) -> CGSize {
+        guard pipelineCache.pipelines != nil else { return .zero }
         // Decoded on the GPU (Apple High Performance): no CPU copy at all.
         var frameInfo = SmmFrameInfo()
         if let raw = smm_session_copy_hardware_frame(session, version, &frameInfo) {
@@ -202,10 +242,10 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         return texture
     }
 
-    // Compiled when the app starts (a few milliseconds), so building the app needs no
-    // Metal toolchain. It draws the Mac's screen as one textured quad; `rect` is where the
+    // Compiled during connection setup, so building the app needs no Metal toolchain.
+    // The shader draws the Mac's screen as one textured quad; `rect` is where the
     // picture lies in the view, in normalised device coordinates: left, top, right, bottom.
-    private static let shaders = """
+    private nonisolated static let shaders = """
     #include <metal_stdlib>
     using namespace metal;
 
@@ -258,8 +298,9 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     private func render() {
         guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let commands = queue.makeCommandBuffer() else { return }
-        if let frame = pendingFrame, let texture, frame.width == texture.width, frame.height == texture.height {
-            if copyIn(frame, to: texture, commands) {
+        if let pipelines = pipelineCache.pipelines, let frame = pendingFrame, let texture,
+           frame.width == texture.width, frame.height == texture.height {
+            if copyIn(frame, to: texture, commands, pipelines: pipelines) {
                 mipsStale = true
                 if Self.traceFrames { textureVersion = version }
                 // The decoder may reuse the picture's memory once released: keep it until the copy is done.
@@ -274,16 +315,16 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
         }
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
         let b = view.bounds
-        if let texture, !pictureRect.isEmpty, b.width > 0, b.height > 0 {
+        if let pipelines = pipelineCache.pipelines, let texture, !pictureRect.isEmpty, b.width > 0, b.height > 0 {
             // Points to normalised device coordinates (y up).
             var rect = SIMD4<Float>(Float(pictureRect.minX / b.width * 2 - 1), Float(1 - pictureRect.minY / b.height * 2),
                                     Float(pictureRect.maxX / b.width * 2 - 1), Float(1 - pictureRect.maxY / b.height * 2))
             if let scissor = scissor(in: b) {
                 encoder.setScissorRect(scissor)
-                encoder.setRenderPipelineState(pipeline)
+                encoder.setRenderPipelineState(pipelines.screen)
                 encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
                 encoder.setFragmentTexture(texture, index: 0)
-                encoder.setFragmentSamplerState(sampler, index: 0)
+                encoder.setFragmentSamplerState(pipelines.sampler, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
                 draws += 1
                 if Self.traceFrames { submittedVersion = textureVersion }
@@ -306,7 +347,8 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
     }
 
     /// Copy a GPU-decoded picture into `texture`: a plain copy for BGRA, a conversion for YUV.
-    private func copyIn(_ frame: HardwareFrame, to texture: MTLTexture, _ commands: MTLCommandBuffer) -> Bool {
+    private func copyIn(_ frame: HardwareFrame, to texture: MTLTexture, _ commands: MTLCommandBuffer,
+                        pipelines: Pipelines) -> Bool {
         switch frame.planes {
         case .bgra(let source):
             guard let blit = commands.makeBlitCommandEncoder() else { return false }
@@ -322,11 +364,11 @@ final class ScreenRenderer: NSObject, MTKViewDelegate {
             guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
             // The whole texture: left, top, right, bottom in normalised device coordinates.
             var rect = SIMD4<Float>(-1, 1, 1, -1)
-            encoder.setRenderPipelineState(convertPipeline)
+            encoder.setRenderPipelineState(pipelines.convert)
             encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
             encoder.setFragmentTexture(luma, index: 0)
             encoder.setFragmentTexture(chroma, index: 1)
-            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.setFragmentSamplerState(pipelines.sampler, index: 0)
             encoder.setFragmentBytes(&conversion, length: MemoryLayout<YUVConversion>.size, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()

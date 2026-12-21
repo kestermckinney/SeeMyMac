@@ -188,6 +188,7 @@ final class RemoteSession {
         size = .zero
         lastPointer = nil
         renderer?.reset()
+        ScreenRenderer.prepare()
         statsAt = Date()
         stats = SmmStats()
         diagnosticsText = ""
