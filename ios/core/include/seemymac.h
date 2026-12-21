@@ -114,6 +114,30 @@ void smm_session_set_clipboard(const SmmSession *session, const char *utf8);
 // pixels. The Mac blanks its own screens and mutes its speakers until the session ends.
 void smm_session_use_virtual_display(const SmmSession *session, uint32_t width, uint32_t height);
 
+// The monitors within the picture, in picture pixels, left to right: the screens a VNC server
+// reports, or the displays in an Apple High Performance picture of the whole desktop. Writes up
+// to `max` to `out` (may be NULL); returns how many there are, 0 when the picture is one monitor
+// or the layout isn't known.
+uint32_t smm_session_monitors(const SmmSession *session, SmmRect *out, uint32_t max);
+
+// One of the remote computer's displays (Apple High Performance): its id and its place in the
+// whole desktop, in backing pixels.
+typedef struct {
+    uint32_t id;
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} SmmDisplay;
+
+// Apple High Performance: every display the Mac has, in its layout order. Writes up to `max` to
+// `out` (may be NULL) and the id of the display the picture shows to `showing` (may be NULL; 0:
+// all of them, or not known); returns how many there are (0 for VNC and RDP).
+uint32_t smm_session_displays(const SmmSession *session, SmmDisplay *out, uint32_t max, uint32_t *showing);
+
+// Apple High Performance: stream display `id`, or all of them combined into one picture (0).
+void smm_session_show_display(const SmmSession *session, uint32_t id);
+
 // The app's built-in Tailscale node (ios/tailnet, tailnet.h). Once set, connections to the peers
 // it resolves go through it; set NULL to stop. The struct is copied.
 typedef struct {

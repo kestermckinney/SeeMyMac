@@ -52,7 +52,7 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
   shader is compiled at launch, so building needs no Metal toolchain download.
 - Touch input: tap to click, two-finger tap to right-click, touch and hold then drag to drag,
   two-finger drag to scroll
-- Trackpad mode (the pointer button in the toolbar; remembered between launches). One finger
+- Trackpad mode (the Pointer button in the toolbar; remembered between launches). One finger
   moves a pointer drawn over the picture, faster for quick swipes, and taps click where the
   pointer is. Two-finger tap right-clicks, touch and hold then drag drags, and two-finger
   drag scrolls. A zoomed-in picture scrolls to keep the pointer in view.
@@ -117,7 +117,7 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
   pixel size (1434x660 on an iPhone 16 Pro Max). `screensharingd` mutes the Mac's
   speakers only while a virtual display is in use, and blanks its screens, so this is how
   the sound plays on the iPhone alone. A Mac at its login window keeps it on its own
-  screen: turn on Mirror Display to log in, then Options → Use Separate Display.
+  screen: turn on Mirror Display to log in, then Settings → Use Separate Display.
   H.264 is decoded in software: on a recording of one Mac's H.264 stream, VideoToolbox
   rejected about one slice in five (status -8969) that the software decoder took whole.
   `SEEMYMAC_HP_VT_H264=1` tries VideoToolbox for H.264 anyway (worth trying on a real
@@ -153,10 +153,25 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
   every second in the background), that stops, along with the Tailscale node, and iOS may
   suspend the app. Tested in the simulator against `tools/rdp-test-server`: connected, went
   back, 30 s in the background, then the same session reopened and was closed from the list.
+- In portrait the bar holds Settings (the gear: Display, Use Separate Display, Show Stats),
+  Pointer (Touch or Trackpad) and the keyboard button.
+- A computer with two or more displays: Settings → a display (in portrait) shows one of them,
+  or All Displays; turn the phone and that display fills the screen. VNC and RDP send the whole desktop
+  as one picture, so the chosen display is cut out of it (the zoomable view is the display's
+  size, the renderer clips to it, and touches still map to the whole desktop's pixels).
+  Where each display lies comes from the server (ExtendedDesktopSize). A Mac's own VNC
+  server doesn't say, so High Performance sessions remember the Mac's layout by host name
+  when they connect (`DisplayLayout`, before moving to a display of their own), and a VNC
+  session to that host uses it when it tiles the picture exactly, as the desktop app does.
+  High Performance showing the Mac's own screens (Mirror Display) instead asks the Mac to
+  stream the chosen display (`smm_session_show_display`). Tested in the simulator against a
+  fake VNC server reporting two screens, and with no screens and a remembered layout: the
+  picture, the clipping in landscape, and taps landing on the chosen display. Not yet
+  tested: High Performance against a Mac with two displays.
 - Landscape on a phone: full screen, with only a keyboard button (top right). Going back
   and the pointer and other options are in portrait.
 - Each new picture is drawn at once, and the display link runs at up to 120 Hz.
-- Options → Show Stats overlays the decoder, pictures per second, decode time and lag.
+- Settings → Show Stats overlays the decoder, pictures per second, decode time and lag.
 
 ## Next
 

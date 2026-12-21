@@ -60,20 +60,41 @@ struct SessionView: View {
         .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             if case .connected = session.phase {
+                // Portrait only (landscape hides the bar): settings, the pointer, the keyboard.
+                Menu {
+                    // A remote computer with two or more displays: show one of them. Pick in
+                    // portrait, then turn the phone for it to fill the screen.
+                    if session.displayTitles.count > 1 {
+                        Picker("Display", selection: Binding(
+                            get: { session.displayChoice },
+                            set: { session.chooseDisplay($0) })) {
+                            Label("All Displays", systemImage: "rectangle.split.2x1").tag(-1)
+                            ForEach(Array(session.displayTitles.enumerated()), id: \.offset) { i, title in
+                                Label(title, systemImage: "display").tag(i)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                    }
+                    if session.canUseOwnDisplay {
+                        Section {
+                            // For a mirrored session, e.g. after logging in at the login window.
+                            Button("Use Separate Display", systemImage: "rectangle.on.rectangle") { session.useOwnDisplay() }
+                        }
+                    }
+                    Section {
+                        Toggle("Show Stats", systemImage: "gauge.with.dots.needle.33percent", isOn: $showStats)
+                    }
+                } label: {
+                    Label("Settings", systemImage: "gearshape")
+                }
                 Menu {
                     Picker("Pointer", selection: $trackpad) {
                         Label("Touch", systemImage: "hand.point.up.left").tag(false)
                         Label("Trackpad", systemImage: "cursorarrow").tag(true)
                     }
-                    Divider()
-                    Toggle("Show Stats", systemImage: "gauge.with.dots.needle.33percent", isOn: $showStats)
-                    if session.canUseOwnDisplay {
-                        Divider()
-                        // For a mirrored session, e.g. after logging in at the login window.
-                        Button("Use Separate Display", systemImage: "rectangle.on.rectangle") { session.useOwnDisplay() }
-                    }
+                    .pickerStyle(.inline)
                 } label: {
-                    Label("Options", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
+                    Label("Pointer", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
                 }
                 Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
                        systemImage: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") {

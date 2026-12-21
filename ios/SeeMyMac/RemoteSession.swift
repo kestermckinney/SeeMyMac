@@ -49,6 +49,124 @@ final class RemoteSession {
     /// An Apple High Performance session (which can move to a display of its own).
     @ObservationIgnored private var isHighPerformance = false
     @ObservationIgnored private var link: CADisplayLink?
+    /// The host connected to, for the display layout remembered for it.
+    @ObservationIgnored private var host = ""
+
+    // MARK: Displays
+
+    /// A remote computer with more than one display. VNC (and RDP) send the whole desktop as
+    /// one picture: a chosen display is cut out of it (`crop`). Apple High Performance streams
+    /// one display at a time: the Mac is asked to stream the chosen one.
+    enum Displays: Equatable {
+        case none
+        /// Monitors within the picture, in picture pixels, left to right.
+        case within([CGRect])
+        /// The Mac's displays (High Performance, showing the Mac's own screens).
+        case streamed([MacDisplay])
+    }
+
+    /// One of the Mac's displays: its id, and its place in the desktop in pixels.
+    struct MacDisplay: Equatable {
+        let id: UInt32
+        let rect: CGRect
+    }
+
+    private(set) var displays = Displays.none
+    /// VNC and RDP: the monitor cut out of the picture; nil for the whole desktop.
+    private(set) var chosenMonitor: Int?
+    /// High Performance: the display streamed; 0 for all of them, or not known.
+    private(set) var streamedDisplay: UInt32 = 0
+
+    /// The area of the picture to show, in picture pixels; nil for all of it.
+    var crop: CGRect? {
+        guard case .within(let m) = displays, let i = chosenMonitor, m.indices.contains(i) else { return nil }
+        return m[i]
+    }
+
+    /// The Display menu's choices, in order, each with its size in pixels.
+    var displayTitles: [String] {
+        let sizes: [(Int, Int)] = switch displays {
+        case .none: []
+        case .within(let m): m.map { (Int($0.width), Int($0.height)) }
+        case .streamed(let d): d.map { (Int($0.rect.width), Int($0.rect.height)) }
+        }
+        return sizes.enumerated().map { "Display \($0.offset + 1) · \($0.element.0)×\($0.element.1)" }
+    }
+
+    /// The chosen entry of `displayTitles`; -1 for all displays.
+    var displayChoice: Int {
+        switch displays {
+        case .none: -1
+        case .within: chosenMonitor ?? -1
+        case .streamed(let d): d.firstIndex { $0.id == streamedDisplay } ?? -1
+        }
+    }
+
+    /// Show one display (an index into `displayTitles`), or all of them (-1).
+    func chooseDisplay(_ i: Int) {
+        switch displays {
+        case .none: break
+        case .within(let m):
+            chosenMonitor = m.indices.contains(i) ? i : nil
+            Log.screen.info("Showing \(i < 0 ? "every display" : "display \(i + 1)", privacy: .public) of the picture")
+        case .streamed(let d):
+            let id = d.indices.contains(i) ? d[i].id : 0
+            smm_session_show_display(raw, id)
+            // Now, rather than when the next picture says so.
+            streamedDisplay = id
+            Log.screen.info("Asked the Mac to stream \(id == 0 ? "every display" : "display \(id)", privacy: .public)")
+        }
+    }
+
+    /// Look again at the remote computer's displays (they change when one is plugged in, or
+    /// when High Performance moves to a display of its own).
+    private func refreshDisplays() {
+        guard let raw else { return }
+        var showing: UInt32 = 0
+        let count = Int(smm_session_displays(raw, nil, 0, nil))
+        var found = Displays.none
+        if count > 1, !onOwnDisplay {
+            var list = [SmmDisplay](repeating: SmmDisplay(), count: count)
+            let n = Int(smm_session_displays(raw, &list, UInt32(count), &showing))
+            found = .streamed(list.prefix(n).map { MacDisplay(id: $0.id, rect: Self.rect($0)) })
+        } else if count == 0 {
+            let monitors = Int(smm_session_monitors(raw, nil, 0))
+            if monitors > 1 {
+                var list = [SmmRect](repeating: SmmRect(), count: monitors)
+                let n = Int(smm_session_monitors(raw, &list, UInt32(monitors)))
+                found = .within(list.prefix(n).map { CGRect(x: Int($0.x), y: Int($0.y), width: Int($0.width), height: Int($0.height)) })
+            } else if let remembered = DisplayLayout.monitors(for: host, in: size) {
+                // A Mac's own VNC server reports no monitors: use the layout a High
+                // Performance session to it reported, when it tiles exactly this picture.
+                found = .within(remembered)
+            }
+        }
+        if found != displays {
+            if case .within(let m) = found, let i = chosenMonitor, m.indices.contains(i) {
+                // Same choice still there.
+            } else {
+                chosenMonitor = nil
+            }
+            displays = found
+            Log.screen.info("Displays: \(String(describing: found), privacy: .public)")
+        }
+        if case .streamed = found, showing != streamedDisplay { streamedDisplay = showing }
+    }
+
+    /// High Performance, before it moves to a display of its own: remember the Mac's
+    /// displays, for VNC sessions to it.
+    private func rememberLayout() {
+        guard isHighPerformance, let raw else { return }
+        let count = Int(smm_session_displays(raw, nil, 0, nil))
+        guard count > 1 else { return }
+        var list = [SmmDisplay](repeating: SmmDisplay(), count: count)
+        let n = Int(smm_session_displays(raw, &list, UInt32(count), nil))
+        DisplayLayout.remember(list.prefix(n).map(Self.rect), for: host)
+    }
+
+    private static func rect(_ d: SmmDisplay) -> CGRect {
+        CGRect(x: Int(d.x), y: Int(d.y), width: Int(d.width), height: Int(d.height))
+    }
     @ObservationIgnored private var buttons: UInt8 = 0
 
     isolated deinit {
@@ -59,6 +177,10 @@ final class RemoteSession {
         disconnect()
         clipSynced = nil
         onOwnDisplay = false
+        self.host = host
+        displays = .none
+        chosenMonitor = nil
+        streamedDisplay = 0
         isHighPerformance = kind == .highPerformance
         pendingDisplay = isHighPerformance && !mirrorDisplay ? Self.ownDisplaySize() : nil
         phase = .connecting("Starting…")
@@ -111,6 +233,8 @@ final class RemoteSession {
         Log.screen.info("Moving to a \(size.width)x\(size.height) display of its own")
         smm_session_use_virtual_display(raw, size.width, size.height)
         onOwnDisplay = true
+        displays = .none
+        chosenMonitor = nil
     }
 
     /// Landscape, at half this iPhone's pixel resolution: the Mac draws at 1x, so a Mac
@@ -287,11 +411,15 @@ final class RemoteSession {
             statsAt = Date()
             stats = smm_session_stats(raw)
             shownPerSecond = Double(renderer?.takeDraws() ?? 0) / elapsed
+            refreshDisplays()
         }
         poll()
         if let renderer {
             let now = renderer.update(from: raw)
-            if now != size { size = now }
+            if now != size {
+                size = now
+                refreshDisplays()
+            }
         } else {
             setLinkRate(drawing: false)
         }
@@ -312,6 +440,8 @@ final class RemoteSession {
                 Log.screen.info("Connected: \(ev.width)x\(ev.height)")
                 phase = .connected(name: text ?? "")
                 sendClipboardIfChanged()
+                // High Performance knows the Mac's layout by now (its first picture came with it).
+                rememberLayout()
                 // HP starts on the Mac's own screen; move to this iPhone's display once.
                 if pendingDisplay != nil { useOwnDisplay() }
             case Int32(SMM_EVENT_DISCONNECTED), Int32(SMM_EVENT_SESSION_ENDED):
@@ -331,4 +461,33 @@ private final class DisplayLinkTarget: NSObject {
     let action: () -> Void
     init(_ action: @escaping () -> Void) { self.action = action }
     @objc func fire() { action() }
+}
+
+/// The display layouts High Performance sessions reported, by host, for VNC sessions to the
+/// same Macs: a Mac's own VNC server sends its displays as one picture without saying where
+/// each one is. Kept in UserDefaults.
+enum DisplayLayout {
+    private static let key = "displayLayouts"
+
+    static func remember(_ displays: [CGRect], for host: String) {
+        var all = UserDefaults.standard.dictionary(forKey: key) as? [String: [[Int]]] ?? [:]
+        let entry = displays.map { [Int($0.minX), Int($0.minY), Int($0.width), Int($0.height)] }
+        guard all[host.lowercased()] != entry else { return }
+        all[host.lowercased()] = entry
+        UserDefaults.standard.set(all, forKey: key)
+        Log.screen.info("Remembered \(displays.count) displays for \(host, privacy: .private)")
+    }
+
+    /// The remembered displays of `host`, left to right, when they tile a picture of `size`
+    /// exactly (as the desktop app checks); nil otherwise.
+    static func monitors(for host: String, in size: CGSize) -> [CGRect]? {
+        guard size.width > 0,
+              let entry = (UserDefaults.standard.dictionary(forKey: key) as? [String: [[Int]]])?[host.lowercased()],
+              entry.count > 1, entry.allSatisfy({ $0.count == 4 }) else { return nil }
+        let rects = entry.map { CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) }
+        let whole = CGRect(origin: .zero, size: size)
+        guard rects.allSatisfy({ !$0.isEmpty && whole.contains($0) }),
+              rects.map(\.maxX).max() == size.width, rects.map(\.maxY).max() == size.height else { return nil }
+        return rects.sorted { ($0.minX, $0.minY) < ($1.minX, $1.minY) }
+    }
 }
