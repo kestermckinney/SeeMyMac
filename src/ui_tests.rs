@@ -189,6 +189,55 @@ fn vnc_frame_after_retry_can_reuse_the_first_version(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn opening_a_session_interrupts_the_idle_poll(cx: &mut TestAppContext) {
+    let _ = env_logger::builder().is_test(true).try_init();
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, false);
+    // A second server drops the socket before publishing a picture.
+    let closing = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closing_port = closing.local_addr().unwrap().port();
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| {
+        app.settings.check_updates = false;
+        app.store.get_mut("c2").unwrap().port = closing_port.to_string();
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+
+    open_and_login(cx, &view, "c1");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !view.read_with(cx, |app, _| !app.sessions["c1"].tiles.is_empty()) {
+        // The picture wake must work even when the clock never reaches the next timer.
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "the first picture never woke the UI");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.update(|window, cx| view.update(cx, |app, cx| app.close_session("c1", window, cx)));
+    cx.executor().advance_clock(Duration::from_millis(500));
+
+    let (closed, did_close) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (socket, _) = closing.accept().unwrap();
+        drop(socket);
+        closed.send(()).unwrap();
+    });
+    open_and_login(cx, &view, "c2");
+    did_close.recv_timeout(Duration::from_secs(5)).unwrap();
+    cx.run_until_parked();
+    // Let the worker report EOF and drive the fast fallback, always below the idle interval.
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(100));
+        cx.executor().advance_clock(Duration::from_millis(33));
+        if view.read_with(cx, |app, _| matches!(app.sessions["c2"].status, Status::Failed(_))) {
+            return;
+        }
+    }
+    panic!("the failed connection never switched to the fast poll");
+}
+
+#[gpui::test]
 fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (port, _input) = fake_mac(24, 20, false);
@@ -338,6 +387,14 @@ fn updates_are_checked_periodically_without_interrupting_a_session(cx: &mut Test
     // Back on the start screen, it is offered.
     cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
     tick_until(cx, &view, "update offered", |a| a.st.view == View::Update);
+
+    // An overdue update check also starts from the idle timer with no session/frame wake.
+    view.update(cx, |app, _| {
+        app.update = crate::app::UpdateStatus::Idle;
+        app.settings.last_update_check = now - crate::app::UPDATE_INTERVAL;
+    });
+    cx.executor().advance_clock(Duration::from_millis(250));
+    assert!(view.read_with(cx, |app, _| app.settings.last_update_check >= now));
 }
 
 #[cfg(target_os = "linux")]
@@ -504,7 +561,9 @@ fn find_computers_fills_in_the_host_name(cx: &mut TestAppContext) {
     let b = cx.debug_bounds("btn-find-hosts").expect("search button beside the host field");
     cx.simulate_click(b.center(), gpui::Modifiers::default());
     draw(cx);
-    assert!(view.read_with(cx, |a, _| a.discover.is_some()));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |a, _| !a.discover.as_ref().unwrap().searching_shown),
+        "opening discovery wakes its poll without advancing the clock");
     let b = cx.debug_bounds("found-0").expect("first found computer listed");
     cx.simulate_click(b.center(), gpui::Modifiers::default());
     view.read_with(cx, |a, _| {
@@ -1639,7 +1698,7 @@ fn local_clipboard_text_is_sent_to_the_session_once(cx: &mut TestAppContext) {
     let mut all = vec![];
     while texts(&all).is_empty() {
         assert!(Instant::now() < end, "clipboard text never reached the server");
-        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        cx.executor().advance_clock(Duration::from_millis(33));
         while let Ok(v) = rx.try_recv() {
             all = v;
         }
@@ -1649,7 +1708,7 @@ fn local_clipboard_text_is_sent_to_the_session_once(cx: &mut TestAppContext) {
     // Unchanged clipboard: nothing more is sent over the next few polls.
     let end = Instant::now() + Duration::from_millis(1800);
     while Instant::now() < end {
-        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        cx.executor().advance_clock(Duration::from_millis(33));
         while let Ok(v) = rx.try_recv() {
             all = v;
         }

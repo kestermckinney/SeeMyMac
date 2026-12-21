@@ -414,19 +414,23 @@ impl App {
             span_opening: false,
             _poll: None,
         };
-        // Wake for each new picture (so it is drawn at once, not up to a poll
-        // interval later), and at least every 33 ms for connection events.
-        app._poll = Some(cx.spawn_in(window, async move |this, cx| loop {
-            let timer = cx.background_executor().timer(Duration::from_millis(33));
-            futures_lite::future::or(timer, async {
-                let _ = woken.recv().await;
-            })
-            .await;
-            // Always in this (the main) window: `update_in` would use the window that last drew
-            // the app, which is a spanning window once one is open.
-            let ticked = cx.update(|window, cx| this.update(cx, |this, cx| this.tick(window, cx)));
-            if !matches!(ticked, Ok(Ok(()))) {
-                break;
+        // Picture and update producers wake the loop directly. Use the fast fallback for
+        // session events, clipboard checks and edge scrolling, and while discovery is open.
+        app._poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut interval = IDLE_POLL;
+            loop {
+                let timer = cx.background_executor().timer(interval);
+                futures_lite::future::or(timer, async {
+                    let _ = woken.recv().await;
+                })
+                .await;
+                // Always use the main window, even when a spanning window drew the app last.
+                let ticked = cx.update(|window, cx| this.update(cx, |this, cx| {
+                    this.tick(window, cx);
+                    this.poll_interval()
+                }));
+                let Ok(Ok(next)) = ticked else { break };
+                interval = next;
             }
         }));
         // Closing the main window while spanning ends that connection, which closes the
@@ -508,7 +512,7 @@ impl App {
     fn begin_login(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.store.get(id).cloned() else { return };
         if !conn.proto.is_implemented() {
-            self.start_connect(id);
+            self.start_connect(id, cx);
             return;
         }
         let saved = if conn.credentials == model::CredentialMode::Vault {
@@ -527,7 +531,7 @@ impl App {
                 if let Some(s) = self.sessions.get_mut(id) {
                     s.pass = pw;
                 }
-                self.start_connect(id);
+                self.start_connect(id, cx);
             }
             None => self.show_password(id, None, window, cx),
         }
@@ -546,12 +550,13 @@ impl App {
         }
     }
 
-    fn start_connect(&mut self, id: &str) {
+    fn start_connect(&mut self, id: &str, cx: &gpui::App) {
         let conn = match self.store.get(id) {
             Some(c) => c.clone(),
             None => return,
          };
         let size = self.requested_size(&conn);
+        (self.local_display_ids, self.local_displays) = local_displays(cx).into_iter().unzip();
         let displays = self.local_displays.clone();
         let s = match self.sessions.get_mut(id) {
             Some(s) => s,
@@ -615,6 +620,8 @@ impl App {
         }
         s.remote_mods = [false; 4];
         s.handle = Some(handle);
+        // Leave the idle wait even if the worker already reported a frame or an error.
+        let _ = self.wake.try_send(());
     }
 
     pub fn close_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -640,7 +647,7 @@ impl App {
         if let Some(s) = self.sessions.get_mut(id) {
             s.attempts = 0;
         }
-        self.start_connect(id);
+        self.start_connect(id, cx);
         cx.notify();
     }
 
@@ -694,6 +701,14 @@ impl App {
             // Macs and VNC servers expect Unix line endings.
             h.send(Input::Clipboard(text.replace("\r\n", "\n")));
             s.clip_synced = Some(text);
+        }
+    }
+
+    fn poll_interval(&self) -> Duration {
+        if self.discover.is_some() || self.sessions.values().any(|s| s.handle.is_some() || s.retry_at.is_some()) {
+            SESSION_POLL
+        } else {
+            IDLE_POLL
         }
     }
 
@@ -818,7 +833,7 @@ impl App {
 
             // Scheduled reconnect.
             if s.retry_at.map_or(false, |t| Instant::now() >= t) {
-                self.start_connect(&id);
+                self.start_connect(&id, cx);
                 changed = true;
                 continue;
             }
@@ -1041,7 +1056,7 @@ impl App {
             s.pass = p.pass;
             s.attempts = 0;
         }
-        self.start_connect(&p.conn_id);
+        self.start_connect(&p.conn_id, cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1296,6 +1311,7 @@ impl App {
         }
         self.pick = None;
         self.discover = Some((self.discover_start)());
+        let _ = self.wake.try_send(());
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -2441,6 +2457,9 @@ impl App {
         self.pan_by_at(mon, area, dx, dy)
     }
 }
+
+const SESSION_POLL: Duration = Duration::from_millis(33);
+const IDLE_POLL: Duration = Duration::from_millis(250);
 
 /// Apple HP picture refresh. Each video stream's picture is one whole display:
 /// take it from its framebuffer (no copy) and keep it as that stream's latest
