@@ -208,6 +208,7 @@ pub struct PwPrompt {
 }
 
 pub struct App {
+    pub(crate) show_session_stats: bool,
     pub launch_start: Option<Instant>,
     pub(crate) launch_frame_scheduled: bool,
     pub store: Store,
@@ -353,6 +354,7 @@ impl App {
         window.focus(&focus, cx);
         let (wake, woken) = async_channel::bounded::<()>(1);
         let mut app = Self {
+            show_session_stats: false,
             launch_start: None,
             launch_frame_scheduled: false,
             wake,
@@ -956,7 +958,8 @@ impl App {
                         let mut f = fb.lock().unwrap();
                         let decode_ms = f.timing_decode_ms();
                         if let Some(timing) = f.timing.as_mut() {
-                            timing.report(decode_ms, None);
+                            let published = timing.report(decode_ms, None);
+                            changed |= published && active && self.show_session_stats && self.st.view == View::Idle;
                         }
                     }
                 }

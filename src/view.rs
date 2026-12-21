@@ -473,6 +473,15 @@ impl App {
             .child(div().flex_1())
             .children(mon_sel)
             .child(div().px(px(8.0)).text_color(rgb(MUTED)).flex_none().child(res))
+            .when(self.active_session().is_some_and(|s| s.status == Status::Connected), |d| {
+                d.child(tool_btn("btn-session-stats", "Stats")
+                    .debug_selector(|| "btn-session-stats".into())
+                    .when(self.show_session_stats, |b| b.text_color(rgb(ACCENT_DARK)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_session_stats = !this.show_session_stats;
+                        cx.notify();
+                    })))
+            })
             .child(tool_btn("btn-switch", "").child(svg().path("ui/switch.svg").size(px(16.0)).text_color(rgb(TEXT))).on_click(cx.listener(|this, _, window, cx| {
                 this.st.toggle_view(View::Switcher);
                 window.focus(&this.focus, cx);
@@ -502,6 +511,30 @@ impl App {
                     .child(svg().path(if self.st.full { "ui/fullscreen-exit.svg" } else { "ui/fullscreen.svg" }).size(px(16.0)).text_color(rgb(TEXT)))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
             )
+    }
+
+    fn session_stats(&self, session: &crate::app::Session) -> Option<Div> {
+        let handle = session.handle.as_ref()?;
+        let mut stats = div().absolute().top(px(8.0)).left(px(8.0))
+            .flex().flex_col().gap(px(6.0)).px(px(10.0)).py(px(8.0))
+            .rounded(px(8.0)).bg(rgba(0x0D1117EB)).text_size(px(12.0));
+        for (stream, fb) in std::iter::once(&handle.fb).chain(handle.fb2.as_ref()).enumerate() {
+            let fb = fb.lock().unwrap();
+            if stream > 0 && fb.version == 0 {
+                continue;
+            }
+            let data = fb.timing.as_ref().map_or_else(Default::default, |timing| timing.overlay_data());
+            drop(fb);
+            let lines = data.lines();
+            let heading = if handle.fb2.is_some() { format!("Session stats · Stream {}", stream + 1) } else { "Session stats".into() };
+            stats = stats.child(div().flex().flex_col()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+                .when(!crate::session_timing::enabled(), |d| {
+                    d.child("Set SEEMYMAC_SESSION_TIMING=1 and relaunch to collect timings.")
+                })
+                .children(lines.into_iter().take(6)));
+        }
+        Some(stats)
     }
 
     /// Picker lists opened from the toolbar (scaling and special key combinations).
@@ -1483,6 +1516,10 @@ impl Render for App {
                 }
             }))
             .child(content)
+            .children((view == View::Idle && self.show_session_stats)
+                .then(|| self.active_session().filter(|s| s.status == Status::Connected))
+                .flatten()
+                .and_then(|session| self.session_stats(session)))
             .child(crate::app::held_mouse(cx.entity().downgrade(), |this, _, pos, b, d| this.held_pointer(pos, b, d)))
             .when(!self.st.pinned && bar, |d| d.child(self.pull_tab(cx)))
             .when(!self.st.pinned && bar && self.pull_drag.is_some(), |d| d.child(self.pull_drag_overlay(cx)))

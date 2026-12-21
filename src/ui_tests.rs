@@ -188,6 +188,39 @@ fn vnc_frame_after_retry_can_reuse_the_first_version(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.simulate_next_frame(cx));
 }
 
+#[gpui::test]
+fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| app.settings.check_updates = false);
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "static red picture", |app| {
+        app.sessions["c1"].tiles.first()
+            .and_then(|tile| tile.image.as_bytes(0))
+            .is_some_and(|bytes| bytes.get(2) == Some(&255))
+    });
+    view.update(cx, |app, cx| {
+        app.st.pinned = true;
+        cx.notify();
+    });
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    let original = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.clone());
+
+    for visible in [true, false] {
+        let button = cx.debug_bounds("btn-session-stats").expect("stats button painted");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        draw(cx);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.show_session_stats, visible);
+            assert!(std::sync::Arc::ptr_eq(&original, &app.sessions["c1"].tiles[0].image));
+        });
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+}
+
 fn tick_until(cx: &mut VisualTestContext, view: &gpui::Entity<App>, what: &str, ok: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {

@@ -395,6 +395,19 @@ pub extern "C" fn smm_session_trace_frame(s: *const SmmSession, version: u64, re
     }
 }
 
+/// Format the latest diagnostics for the session overlay. Release with smm_string_free.
+#[no_mangle]
+pub extern "C" fn smm_session_diagnostics_text(s: *const SmmSession) -> *mut c_char {
+    let Some(s) = session(s) else { return ptr::null_mut() };
+    let data = if s.trace {
+        let f = s.handle.fb.lock().unwrap();
+        f.timing.as_ref().map_or_else(Default::default, |timing| timing.overlay_data())
+    } else {
+        Default::default()
+    };
+    out(data.lines().join("\n"))
+}
+
 /// Move the pointer to (x, y) in remote pixels with `buttons` held
 /// (bit 0 left, 1 middle, 2 right, 3/4 scroll up/down, 5/6 scroll left/right).
 #[no_mangle]
