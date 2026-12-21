@@ -125,6 +125,12 @@ pub fn connect(host: &str, port: u16, on_try: impl FnMut(&SocketAddr)) -> Result
 }
 
 fn connect_within(host: &str, port: u16, limit: Duration, mut on_try: impl FnMut(&SocketAddr)) -> Result<TcpStream> {
+    // A peer the app's own Tailscale node knows (the iPhone's): the system cannot route to it.
+    if let Some((node, ip)) = crate::tailnet::route(host) {
+        let a = SocketAddr::new(ip, port);
+        on_try(&a);
+        return node.dial(ip, port, limit).map_err(|e| anyhow!("cannot reach {host} ({ip}) over Tailscale: {e}"));
+    }
     let mut addrs = resolve(host, port)?;
     let start = Instant::now();
     let deadline = start + limit;

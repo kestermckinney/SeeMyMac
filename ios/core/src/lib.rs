@@ -10,8 +10,12 @@
 //! picture that changed.
 
 use see_my_mac::rfb::{self, Event, Handle, Input};
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::ptr;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// A running connection. Opaque to C.
 pub struct SmmSession {
@@ -370,6 +374,81 @@ pub extern "C" fn smm_keysym(key: *const c_char) -> u32 {
     rfb::keysym(&k, single.then_some(k.as_str())).unwrap_or(0)
 }
 
+// ----- the built-in Tailscale node -----------------------------------------------------
+
+/// The app's built-in Tailscale node: functions of ios/tailnet (tailnet.h), handed over by the app
+/// so this crate need not link the Go library (its tests run without it).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SmmTailnet {
+    /// The peer's tailnet address for a host name, or null; freed with `free`.
+    pub resolve: extern "C" fn(host: *mut c_char) -> *mut c_char,
+    /// Dial host:port over the tailnet; a loopback port to connect to, or -1.
+    pub dial_tcp: extern "C" fn(host: *mut c_char, port: c_int, timeout_ms: c_int) -> c_int,
+    /// Relay UDP between the node's tailnet address at tail_port and peer:peer_port; a loopback
+    /// port, or -1.
+    pub udp_relay: extern "C" fn(tail_port: c_int, peer: *mut c_char, peer_port: c_int) -> c_int,
+    pub udp_close: extern "C" fn(port: c_int),
+    /// The last error's text; freed with `free`.
+    pub last_error: extern "C" fn() -> *mut c_char,
+    pub free: extern "C" fn(p: *mut c_char),
+}
+
+struct Tailnet(SmmTailnet);
+
+impl Tailnet {
+    fn take(&self, p: *mut c_char) -> Option<String> {
+        if p.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        (self.0.free)(p);
+        Some(s)
+    }
+
+    fn error(&self) -> io::Error {
+        let why = self.take((self.0.last_error)()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Tailscale failed".into());
+        io::Error::other(why)
+    }
+
+    fn port(&self, r: c_int) -> io::Result<u16> {
+        u16::try_from(r).ok().filter(|p| *p != 0).ok_or_else(|| self.error())
+    }
+}
+
+impl see_my_mac::tailnet::Node for Tailnet {
+    fn resolve(&self, host: &str) -> Option<IpAddr> {
+        let h = CString::new(host).ok()?;
+        self.take((self.0.resolve)(h.as_ptr() as *mut c_char))?.parse().ok()
+    }
+
+    fn dial(&self, ip: IpAddr, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+        let h = CString::new(ip.to_string()).unwrap();
+        let ms = c_int::try_from(timeout.as_millis()).unwrap_or(c_int::MAX);
+        let local = self.port((self.0.dial_tcp)(h.as_ptr() as *mut c_char, port.into(), ms))?;
+        let s = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, local)), Duration::from_secs(5))?;
+        s.set_nodelay(true).ok();
+        Ok(s)
+    }
+
+    fn udp_relay(&self, port: u16, peer: SocketAddrV4) -> io::Result<see_my_mac::tailnet::UdpRelay> {
+        let h = CString::new(peer.ip().to_string()).unwrap();
+        let local = self.port((self.0.udp_relay)(port.into(), h.as_ptr() as *mut c_char, peer.port().into()))?;
+        let close = self.0.udp_close;
+        Ok(see_my_mac::tailnet::UdpRelay::new(SocketAddrV4::new(Ipv4Addr::LOCALHOST, local), move || close(local.into())))
+    }
+}
+
+/// Route connections to the peers the node knows through it; null stops doing so.
+///
+/// # Safety
+/// `tailnet` is null or points to a valid [`SmmTailnet`] (copied; it need not outlive the call).
+#[no_mangle]
+pub unsafe extern "C" fn smm_tailnet_set(tailnet: *const SmmTailnet) {
+    let node = unsafe { tailnet.as_ref() }.map(|t| Arc::new(Tailnet(*t)) as Arc<dyn see_my_mac::tailnet::Node>);
+    see_my_mac::tailnet::set(node);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +590,70 @@ mod tests {
         assert_eq!(upload(s, 8, 4, v, false), [(rect(0, 0, 8, 4), 0, 32)]);
         assert_eq!(upload(s, 8, 4, v + 1, true), [(rect(0, 0, 8, 4), 0, 32)]);
         smm_session_free(s);
+    }
+
+    mod fake_tailnet {
+        use super::*;
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        pub static LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
+        pub static CLOSED: Mutex<Vec<c_int>> = Mutex::new(Vec::new());
+
+        pub extern "C" fn resolve(host: *mut c_char) -> *mut c_char {
+            match unsafe { CStr::from_ptr(host) }.to_str().unwrap() {
+                "pauls-imac" => CString::new("100.108.34.100").unwrap().into_raw(),
+                _ => ptr::null_mut(),
+            }
+        }
+        pub extern "C" fn dial_tcp(host: *mut c_char, port: c_int, _ms: c_int) -> c_int {
+            assert_eq!(unsafe { CStr::from_ptr(host) }.to_str().unwrap(), "100.108.34.100");
+            if port != 5900 {
+                return -1;
+            }
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let p = l.local_addr().unwrap().port();
+            *LISTENER.lock().unwrap() = Some(l);
+            p.into()
+        }
+        pub extern "C" fn udp_relay(tail_port: c_int, _peer: *mut c_char, peer_port: c_int) -> c_int {
+            assert_eq!(tail_port, peer_port);
+            40000 + tail_port - 5900
+        }
+        pub extern "C" fn udp_close(port: c_int) {
+            CLOSED.lock().unwrap().push(port);
+        }
+        pub extern "C" fn last_error() -> *mut c_char {
+            CString::new("connection refused").unwrap().into_raw()
+        }
+        pub extern "C" fn free(p: *mut c_char) {
+            drop(unsafe { CString::from_raw(p) });
+        }
+    }
+
+    #[test]
+    fn the_app_tailnet_node_carries_connections_to_its_peers() {
+        use fake_tailnet as f;
+        let t = SmmTailnet { resolve: f::resolve, dial_tcp: f::dial_tcp, udp_relay: f::udp_relay, udp_close: f::udp_close, last_error: f::last_error, free: f::free };
+        unsafe { smm_tailnet_set(&t) };
+        let (node, ip) = see_my_mac::tailnet::route("pauls-imac").expect("routed");
+        assert_eq!(ip.to_string(), "100.108.34.100");
+        assert!(see_my_mac::tailnet::route("192.168.1.126").is_none());
+
+        // TCP: the stream is the loopback connection the node handed out.
+        let s = node.dial(ip, 5900, Duration::from_secs(5)).expect("dialled");
+        let (accepted, _) = f::LISTENER.lock().unwrap().as_ref().unwrap().accept().unwrap();
+        assert_eq!(s.local_addr().unwrap(), accepted.peer_addr().unwrap());
+        let e = node.dial(ip, 5901, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(e.to_string(), "connection refused");
+
+        // UDP: the relay's loopback address, closed when dropped.
+        let r = node.udp_relay(5901, "100.108.34.100:5901".parse().unwrap()).unwrap();
+        assert_eq!(r.addr.to_string(), "127.0.0.1:40001");
+        drop(r);
+        assert_eq!(*f::CLOSED.lock().unwrap(), vec![40001]);
+
+        unsafe { smm_tailnet_set(ptr::null()) };
+        assert!(see_my_mac::tailnet::route("pauls-imac").is_none());
     }
 }

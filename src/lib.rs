@@ -17,6 +17,7 @@ pub mod rdp_rail;
 pub mod rdp_scard;
 pub mod rfb;
 pub mod state;
+pub mod tailnet;
 pub mod vault;
 
 // The GPUI desktop app.

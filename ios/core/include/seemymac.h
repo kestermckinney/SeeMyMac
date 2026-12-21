@@ -114,6 +114,18 @@ void smm_session_set_clipboard(const SmmSession *session, const char *utf8);
 // pixels. The Mac blanks its own screens and mutes its speakers until the session ends.
 void smm_session_use_virtual_display(const SmmSession *session, uint32_t width, uint32_t height);
 
+// The app's built-in Tailscale node (ios/tailnet, tailnet.h). Once set, connections to the peers
+// it resolves go through it; set NULL to stop. The struct is copied.
+typedef struct {
+    char *(*resolve)(char *host);                                // tailnet IP or NULL; freed with free
+    int (*dial_tcp)(char *host, int port, int timeout_ms);       // loopback port, or -1
+    int (*udp_relay)(int tail_port, char *peer, int peer_port);  // loopback port, or -1
+    void (*udp_close)(int port);
+    char *(*last_error)(void);                                   // freed with free
+    void (*free)(char *p);
+} SmmTailnet;
+void smm_tailnet_set(const SmmTailnet *tailnet);
+
 // X11 keysym for one typed character or a named key ("enter", "backspace", "left", "f1"…); 0 if none.
 uint32_t smm_keysym(const char *key);
 

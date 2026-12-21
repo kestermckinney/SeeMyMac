@@ -9,6 +9,8 @@ enum Log {
     static let core = Logger(subsystem: subsystem, category: "core")
     /// Drawing the Mac's screen.
     static let screen = Logger(subsystem: subsystem, category: "screen")
+    /// The built-in Tailscale node.
+    static let tailnet = Logger(subsystem: subsystem, category: "tailnet")
 
     /// Route the Rust core's log lines here; debug lines too in debug builds.
     static func start() {

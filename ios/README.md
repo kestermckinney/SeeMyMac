@@ -8,23 +8,26 @@ and the iPhone build turns it off.
 ios/
   core/            seemymac_ffi: a C interface to the shared Rust code (staticlib)
     include/       seemymac.h + module.modulemap (imported in Swift as SeeMyMacCore)
+  tailnet/         the built-in Tailscale node (Go, tsnet), built as a C archive
   SeeMyMac/        the SwiftUI app
   project.yml      XcodeGen spec (the .xcodeproj is generated, not checked in)
   build-core.sh    builds core for device + simulator into build/SeeMyMacCore.xcframework
-  generate.sh      build-core.sh, then xcodegen
+  build-tailnet.sh builds tailnet/ for device + simulator into build/TailnetCore.xcframework
+  generate.sh      build-core.sh, build-tailnet.sh, then xcodegen
   make-icon.sh     renders assets/icons/seemac.svg as the app icon (in SeeMyMac/Assets.xcassets)
 ```
 
 ## Build
 
-Requires Xcode, Rust 1.100+ and XcodeGen (`brew install xcodegen`).
+Requires Xcode, Rust 1.100+, Go 1.27+ and XcodeGen (`brew install go xcodegen`).
 
 ```sh
 ios/generate.sh --debug     # quicker Rust rebuilds; without --debug: a release (LTO) core
 open ios/SeeMyMac.xcodeproj
 ```
 
-Run `ios/build-core.sh` again after changing any Rust code.
+Run `ios/build-core.sh` again after changing any Rust code, and `ios/build-tailnet.sh` after
+changing `ios/tailnet`.
 
 To run on an iPhone, connect it, pick it as the run destination in Xcode and press Run.
 Signing is automatic with the team in `project.yml` (2PY624KHXH); the first time, Xcode
@@ -33,7 +36,8 @@ developer under Settings → General → VPN & Device Management. For speed on t
 build the core with `ios/generate.sh` (without `--debug`). The simulator build is for
 Apple silicon only.
 
-Test the C interface with `cargo test -p seemymac_ffi`.
+Test the C interface with `cargo test -p seemymac_ffi`, and the Tailscale node with
+`cd ios/tailnet && go test .`.
 
 The app icon is the desktop icon with square corners (iOS rounds them). After changing
 `assets/icons/seemac.svg`, run `ios/make-icon.sh` and commit the new `AppIcon.png`.
@@ -71,8 +75,30 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
   Tap one to save it, with its `.local` host name. Macs already saved, by name, host name
   or address, aren't offered again. This doesn't use the desktop's `discover.rs`: its
   mdns-sd sends its own multicast, which iOS allows only with a multicast entitlement Apple
-  grants on request. The Tailscale search isn't available either (there's no Tailscale
-  command-line tool on iOS).
+  grants on request. The desktop's Tailscale search isn't available either (there's no
+  Tailscale command-line tool on iOS); the built-in node below lists the tailnet instead.
+
+- **Built-in Tailscale node** (the network button, top left). The phone joins the tailnet as
+  its own device, named `<phone name>-seemymac` by default (usually `iphone-seemymac`: iOS
+  gives apps only "iPhone" as the name) and renamable. It uses Tailscale's tsnet in
+  userspace (`ios/tailnet`, Go, linked as a C archive), so no VPN profile is involved.
+  - Sign-in is by link only: the Tailscale login page opens inside the app (Safari view),
+    so the node keeps running while you sign in. Its keys live in Application Support,
+    left out of backups; it stays signed in and listed in the tailnet until Sign Out.
+    A custom control server (Headscale) can be set while signed out.
+  - It runs while the app is in front: started when the app becomes active, stopped in the
+    background.
+  - Connections: the Rust core asks the node (`src/tailnet.rs`, registered with
+    `smm_tailnet_set`) whether it knows the host (a tailnet IP, a MagicDNS name or a peer's
+    name). If so, TCP goes through it, relayed over a loopback socket, and High
+    Performance's UDP media is relayed datagram by datagram: the node holds the media ports
+    on its tailnet address. While the Tailscale app's VPN is connected (an interface has an
+    address in `fd7a:115c:a1e0::/48`), the node carries nothing and the system's route is
+    used. `SEEMYMAC_TS_IGNORE_VPN=1` skips that check, for the simulator, which shares the
+    Mac's interfaces.
+  - "On Your Tailnet" in the list: online peers (not phones or tablets) that answer on
+    5900 (Screen Sharing or High Performance) or 3389 (RDP), probed through the node every
+    20 seconds. Tap one to save it by its MagicDNS name.
 
 - Apple High Performance (per Mac, the default for new ones; needs macOS 14+ on Apple
   silicon). The protocol is the shared Rust code in hp/. HEVC video is decoded by
@@ -120,6 +146,10 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
 - Options → Show Stats overlays the decoder, pictures per second, decode time and lag.
 
 ## Next
+
+- The built-in Tailscale node on a real iPhone: signing in and RDP over Wi-Fi to a computer
+  off the LAN work. Still to check: VNC, High Performance through the UDP relay (frame rate
+  compared with a direct connection), and mobile data
 
 - Check on real hardware: hardware-keyboard modifiers, trackpad mode, Mirror Display
   off (the Mac going dark and quiet), and RDP against Windows

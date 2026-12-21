@@ -1,9 +1,12 @@
 import SwiftUI
 
-/// The saved Macs, then the Macs Bonjour finds on the local network. Tap a saved Mac to
-/// connect; tap a found one to save it (with its user name and password).
+/// The saved Macs, then the Macs Bonjour finds on the local network, then the computers on the
+/// tailnet (with the built-in Tailscale node signed in). Tap a saved Mac to connect; tap a found
+/// one to save it (with its user name and password).
 struct ConnectionsView: View {
     @Environment(ConnectionStore.self) private var store
+    @Environment(TailnetNode.self) private var tailnet
+    @State private var showingTailscale = false
     @State private var editing: Connection?
     @State private var browser = MacBrowser()
     @Environment(\.scenePhase) private var scenePhase
@@ -12,6 +15,11 @@ struct ConnectionsView: View {
     /// Found Macs not saved yet.
     private var unsaved: [FoundMac] {
         browser.found.filter { f in !store.connections.contains { f.matches($0) } }
+    }
+
+    /// Tailnet computers not saved yet.
+    private var unsavedPeers: [TailnetPeer] {
+        tailnet.peers.filter { p in !store.connections.contains { p.matches($0) } }
     }
 
     var body: some View {
@@ -71,13 +79,51 @@ struct ConnectionsView: View {
                 } footer: {
                     Text(browser.problem ?? "Macs with Screen Sharing turned on in System Settings → General → Sharing.")
                 }
+                if tailnet.running {
+                    Section {
+                        ForEach(unsavedPeers) { p in
+                            Button {
+                                var c = Connection(name: p.name, host: p.host, port: p.kinds[0].defaultPort)
+                                c.kind = p.kinds[0]
+                                editing = c
+                            } label: {
+                                HStack {
+                                    Image(systemName: p.os == "macOS" ? "desktopcomputer" : "pc").foregroundStyle(.secondary)
+                                    VStack(alignment: .leading) {
+                                        Text(p.name).foregroundStyle(.primary)
+                                        Text(([p.host, p.ip] + (p.kinds == [.rdp] ? ["RDP"] : [])).joined(separator: " · "))
+                                            .font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "plus.circle").foregroundStyle(.tint)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if unsavedPeers.isEmpty {
+                            Text(tailnet.peers.isEmpty ? "Looking for computers…" : "Every computer found on the tailnet is saved.")
+                                .foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("On Your Tailnet")
+                    } footer: {
+                        Text("Computers with Screen Sharing or Remote Desktop turned on.")
+                    }
+                }
             }
             .navigationTitle("SeeMyMac")
             .navigationDestination(for: Connection.self) { SessionView(connection: $0) }
             .toolbar {
-                Button("Add", systemImage: "plus") { editing = Connection() }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Tailscale", systemImage: tailnet.running ? "network.badge.shield.half.filled" : "network") { showingTailscale = true }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Add", systemImage: "plus") { editing = Connection() }
+                }
             }
             .sheet(item: $editing) { EditConnectionView(connection: $0) }
+            .sheet(isPresented: $showingTailscale) { TailscaleView() }
             // Browse only while the list is on screen and the app is in front.
             .onAppear { showing = true; browser.start() }
             .onDisappear { showing = false; browser.stop() }

@@ -27,7 +27,13 @@ pub fn is_timeout(e: &std::io::Error) -> bool {
 
 impl Tcp {
     pub fn connect(addr: SocketAddrV4, timeout: Duration) -> Result<Self> {
-        let s = TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout).map_err(|e| match e.kind() {
+        // Through the app's own Tailscale node when it carries this peer (see resolve_ipv4).
+        let routed = crate::tailnet::route_v4(&addr.ip().to_string());
+        let s = match routed {
+            Some((node, ip)) => node.dial(ip.into(), addr.port(), timeout),
+            None => TcpStream::connect_timeout(&SocketAddr::V4(addr), timeout),
+        }
+        .map_err(|e| match e.kind() {
             ErrorKind::ConnectionRefused => anyhow!("The Mac refused the screen-sharing connection. Turn on Screen Sharing in System Settings and check the address."),
             _ if is_timeout(&e) => anyhow!("The Mac did not respond. Check that it is awake and reachable."),
             _ => anyhow!("Could not reach the Mac: {e}"),
@@ -134,6 +140,9 @@ impl Tcp {
 
 /// The HP media transport is IPv4-only, so the control connection must be too.
 pub fn resolve_ipv4(host: &str, port: u16) -> Result<SocketAddrV4> {
+    if let Some((_, ip)) = crate::tailnet::route_v4(host) {
+        return Ok(SocketAddrV4::new(ip, port));
+    }
     let addrs = (host, port).to_socket_addrs().map_err(|e| anyhow!("Could not resolve {host}: {e}"))?;
     for a in addrs {
         if let SocketAddr::V4(v4) = a {
@@ -141,6 +150,17 @@ pub fn resolve_ipv4(host: &str, port: u16) -> Result<SocketAddrV4> {
         }
     }
     bail!("{host} has no IPv4 address. Apple High Performance needs IPv4; enter the Mac's IPv4 address instead.")
+}
+
+/// A media socket on 127.0.0.1, for a relay through the app's own Tailscale node.
+pub fn bind_udp_loopback() -> Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    let _ = s.set_recv_buffer_size(8 * 1024 * 1024);
+    s.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).into()).map_err(|e| anyhow!("Could not open a local UDP socket: {e}"))?;
+    let u: UdpSocket = s.into();
+    u.set_read_timeout(Some(Duration::from_millis(200)))?;
+    Ok(u)
 }
 
 /// Bind a media socket on the same local port the Mac sends from (it streams symmetrically).
