@@ -81,11 +81,10 @@ pub struct Framebuffer {
     /// Signalled after each complete update, so the UI draws it at once instead
     /// of on its next periodic check.
     pub wake: Option<async_channel::Sender<()>>,
-    /// Areas changed since the UI last took them with [`Framebuffer::take_dirty`], for a UI
-    /// that uploads only those (the iPhone app sets it to `Some`). `None`: not kept. Only the
-    /// VNC decoder records them; a UI must treat a new `version` with nothing recorded as a
-    /// change to the whole picture.
+    /// Pixel damage recorded by VNC and RDP. `None` disables tracking.
     pub dirty: Option<Vec<Screen>>,
+    /// Version before the first tracked write and version after the latest tracked write.
+    pub(crate) dirty_versions: Option<(u64, u64)>,
     /// Apple High Performance on iOS: the picture decoded on the GPU (VideoToolbox), in
     /// place of `bgra`, which stays empty.
     pub hardware: Option<crate::hp::decode::HardwareFrame>,
@@ -225,16 +224,20 @@ impl Framebuffer {
         for px in self.bgra.chunks_exact_mut(4) {
             px[3] = 255;
         }
-        self.version += 1;
-        if let Some(d) = &mut self.dirty {
-            d.clear();
-            d.push(Screen { x: 0, y: 0, w, h });
-        }
+        self.clear_dirty();
+        self.mark(Screen { x: 0, y: 0, w, h });
     }
 
-    /// Record a changed area, when changes are kept.
+    /// Publish a pixel change and record its area when tracking is enabled.
     pub(crate) fn mark(&mut self, r: Screen) {
+        let previous = self.version;
+        self.version += 1;
         let Some(d) = &mut self.dirty else { return };
+        let base = match self.dirty_versions {
+            Some((base, latest)) if latest == previous => base,
+            _ => previous,
+        };
+        self.dirty_versions = Some((base, self.version));
         if d.len() < MAX_DIRTY {
             d.push(r);
             return;
@@ -247,9 +250,27 @@ impl Framebuffer {
         d.push(all);
     }
 
+    /// Damage is complete only if every version since the consumer's snapshot was tracked.
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn dirty_since(&self, version: u64) -> Option<&[Screen]> {
+        if self.dirty_versions == Some((version, self.version)) {
+            self.dirty.as_deref().filter(|rects| !rects.is_empty())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty_versions = None;
+        if let Some(dirty) = &mut self.dirty {
+            dirty.clear();
+        }
+    }
+
     /// The areas changed since the last call (empty when none were recorded or changes
     /// are not kept).
     pub fn take_dirty(&mut self) -> Vec<Screen> {
+        self.dirty_versions = None;
         self.dirty.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
@@ -295,7 +316,6 @@ impl Framebuffer {
                 px[3] = 255; // servers leave the pad byte undefined
             }
         }
-        self.version += 1;
         self.mark(Screen { x, y, w, h });
         Ok(())
     }
@@ -1357,8 +1377,10 @@ mod tests {
 
     #[test]
     fn end_to_end_none_auth_raw_copyrect_and_input() {
-        let (port, srv) = fake_server(vec![1], |_| true, |s| {
+        let (ready, tracking_enabled) = std::sync::mpsc::channel();
+        let (port, srv) = fake_server(vec![1], |_| true, move |s| {
             drain_client_setup(s);
+            tracking_enabled.recv_timeout(Duration::from_secs(5)).unwrap();
             // One update: fill 2x1 at (0,0) with red then CopyRect it to (4,2).
             let mut m = vec![0, 0, 0, 2];
             m.extend(rect_header(0, 0, 2, 1, ENC_RAW));
@@ -1393,13 +1415,24 @@ mod tests {
         let h = connect(Config { host: "127.0.0.1".into(), port, username: String::new(), password: String::new() });
         let Event::Connected { width, height, name } = wait_event(&h, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };
         assert_eq!((width, height, name.as_str()), (8, 4, "Test"));
-        // Wait for the pixels to land.
+        let base = {
+            let mut frame = h.fb.lock().unwrap();
+            frame.dirty = Some(Vec::new());
+            frame.version
+        };
+        ready.send(()).unwrap();
+        // Wait for both rectangles to land.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             {
                 let f = h.fb.lock().unwrap();
                 let px = |x: usize, y: usize| f.bgra[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4].to_vec();
-                if px(0, 0) == [0, 0, 255, 255] {
+                if f.version >= base + 2 {
+                    assert_eq!(f.dirty_since(base), Some([
+                        Screen { x: 0, y: 0, w: 2, h: 1 },
+                        Screen { x: 4, y: 2, w: 2, h: 1 },
+                    ].as_slice()));
+                    assert_eq!(px(0, 0), [0, 0, 255, 255]);
                     assert_eq!(px(1, 0), [0, 0, 255, 255]);
                     assert_eq!(px(4, 2), [0, 0, 255, 255], "CopyRect");
                     assert_eq!(px(5, 2), [0, 0, 255, 255]);
@@ -1601,9 +1634,15 @@ mod tests {
 
         f.dirty = Some(Vec::new());
         f.resize(100, 50);
-        f.put_raw(1, 2, 3, 4, &[0; 48]).unwrap();
-        f.copy_rect(0, 0, 10, 20, 2, 2).unwrap();
-        assert_eq!(f.take_dirty(), [r(0, 0, 100, 50), r(1, 2, 3, 4), r(10, 20, 2, 2)]);
+        f.take_dirty();
+        let base = f.version;
+        f.put_raw(1, 2, 3, 4, &[17; 48]).unwrap();
+        f.copy_rect(1, 2, 10, 20, 2, 2).unwrap();
+        let damage = [r(1, 2, 3, 4), r(10, 20, 2, 2)];
+        assert_eq!(f.dirty_since(base), Some(damage.as_slice()));
+        assert_eq!(f.crop(damage[1]), f.crop(r(1, 2, 2, 2)));
+        assert_eq!(f.take_dirty(), damage);
+        assert_eq!(f.dirty_since(base), None);
         assert!(f.take_dirty().is_empty());
 
         // A failed write records nothing.

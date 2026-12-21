@@ -68,6 +68,7 @@ enum UpdateMsg {
     Failed(String),
 }
 
+#[derive(Clone)]
 pub struct Tile {
     pub image: Arc<RenderImage>,
     pub size: (u32, u32),
@@ -338,6 +339,36 @@ fn now_secs() -> u64 {
 fn make_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1))))
+}
+
+/// GPUI images are immutable. Reuse untouched monitor images and rebuild affected monitors
+/// from the authoritative framebuffer.
+fn refresh_monitor_images(
+    frame: &rfb::Framebuffer,
+    rects: &[(usize, rfb::Screen)],
+    previous: &[Tile],
+    damage: Option<&[rfb::Screen]>,
+) -> Option<(Vec<Tile>, usize)> {
+    if frame.bgra.len() != frame.width as usize * frame.height as usize * 4 {
+        return None;
+    }
+    let mut bytes = 0;
+    let mut tiles = Vec::with_capacity(rects.len());
+    for (index, &(monitor, r)) in rects.iter().enumerate() {
+        let size = (r.w, r.h);
+        if let Some(tile) = previous.get(index).filter(|tile| tile.monitor == monitor && tile.size == size) {
+            if damage.is_some_and(|damage| !damage.iter().any(|d|
+                r.x < d.x + d.w && d.x < r.x + r.w && r.y < d.y + d.h && d.y < r.y + r.h
+            )) {
+                tiles.push(tile.clone());
+                continue;
+            }
+        }
+        let pixels = frame.crop(r);
+        bytes += pixels.len();
+        tiles.push(Tile { image: make_image(r.w, r.h, pixels)?, size, monitor, resolution: size });
+    }
+    Some((tiles, bytes))
 }
 
 impl App {
@@ -616,7 +647,11 @@ impl App {
         };
         
         for fb in std::iter::once(&handle.fb).chain(handle.fb2.as_ref()) {
-            fb.lock().unwrap().wake = Some(self.wake.clone());
+            let mut fb = fb.lock().unwrap();
+            fb.wake = Some(self.wake.clone());
+            if matches!(conn.proto, Proto::Vnc | Proto::Rdp) {
+                fb.dirty = Some(Vec::new());
+            }
         }
         s.remote_mods = [false; 4];
         s.handle = Some(handle);
@@ -923,40 +958,49 @@ impl App {
                 let t0 = Instant::now();
                 let arrived;
                 let trace = crate::session_timing::enabled();
-                let (tiles, copied_version) = {
+                let (tiles, copied_version, bytes) = {
                     let mut f = h.fb.lock().unwrap();
                     let acquired = trace.then(Instant::now);
                     arrived = f.published;
-                    s.size = (f.width, f.height);
                     let n = f.screens.len();
-                    let rects: Vec<(usize, geometry_screen::Screen)> = match (eff_mon, n) {
+                    let rects: Vec<(usize, rfb::Screen)> = match (eff_mon, n) {
                         (Mon::All, n) if n > 1 => (0..n).map(|i| (i, f.monitor_rect(i))).collect(),
                         (Mon::Two, n) if n > 1 => vec![(1, f.monitor_rect(1))],
                         (_, n) if n > 1 => vec![(0, f.monitor_rect(0))],
                         _ => vec![(0, f.monitor_rect(usize::MAX))],
                     };
-                    s.offset = rects.first().map_or((0, 0), |(_, r)| (r.x as u16, r.y as u16));
-                    s.origins = rects.iter().map(|(m, r)| (*m, r.x as u16, r.y as u16)).collect();
-                    let tiles = if f.bgra.len() < (f.width * f.height * 4) as usize {
-                        vec![] // nothing received yet
+                    let size = (f.width, f.height);
+                    let origins: Vec<_> = rects.iter().map(|(m, r)| (*m, r.x as u16, r.y as u16)).collect();
+                    let damage = if s.seen_mon == Some(eff_mon) && s.size == size && s.origins == origins {
+                        f.dirty_since(s.seen_version)
                     } else {
-                        rects
-                            .into_iter()
-                            .filter_map(|(monitor, r)| make_image(r.w, r.h, f.crop(r)).map(|image| Tile { image, size: (r.w, r.h), monitor, resolution: (r.w, r.h) }))
-                            .collect::<Vec<_>>()
+                        None
                     };
+                    let Some((tiles, bytes)) = refresh_monitor_images(&f, &rects, &s.tiles, damage) else {
+                        // Retry from the authoritative pixels. Keep the old images and pending damage.
+                        s.seen_mon = None;
+                        continue;
+                    };
+                    f.clear_dirty();
+                    s.size = size;
+                    s.offset = origins.first().map_or((0, 0), |&(_, x, y)| (x, y));
+                    s.origins = origins;
                     let published = f.published;
                     let copied_version = f.version;
                     if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
-                        let bytes = tiles.iter().map(|tile| tile.size.0 as usize * tile.size.1 as usize * 4).sum();
                         timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
-                        if !tiles.is_empty() {
+                        if !tiles.is_empty() && bytes > 0 {
                             timing.handoff(copied_version, published);
                         }
                     }
-                    (tiles, copied_version)
+                    (tiles, copied_version, bytes)
                 };
-                retired.extend(std::mem::replace(&mut s.tiles, tiles).into_iter().map(|t| t.image));
+                let old_tiles = std::mem::replace(&mut s.tiles, tiles);
+                for (index, old) in old_tiles.into_iter().enumerate() {
+                    if !s.tiles.get(index).is_some_and(|tile| Arc::ptr_eq(&tile.image, &old.image)) {
+                        retired.push(old.image);
+                    }
+                }
                 if let (Some(a), Some(i)) = (arrived, self.last_input) {
                     if i.elapsed() < Duration::from_secs(1) {
                         log::debug!("UI: picture ready to draw {} ms after it arrived (copy took {} ms)", a.elapsed().as_millis(), t0.elapsed().as_millis());
@@ -965,7 +1009,7 @@ impl App {
                 s.seen_version = copied_version;
                 s.seen_mon = Some(eff_mon);
                 s.last_build = Instant::now();
-                changed = true;
+                changed |= bytes > 0;
             }
             if crate::session_timing::enabled() {
                 if let Some(h) = &s.handle {

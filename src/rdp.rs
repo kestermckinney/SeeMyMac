@@ -980,7 +980,6 @@ fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Optio
         }
     }
     f.mark(Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 });
-    f.version += 1;
     if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, f.timing.as_mut()) {
         timing.copied(((r - l + 1) * (b - t + 1) * 4) as usize, acquired.duration_since(requested), acquired.elapsed());
         f.published = Some(Instant::now());
@@ -1690,6 +1689,34 @@ fn redirection(cfg: &Config) -> Result<Option<RdpdrChannel>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn published_rectangles_cover_consecutive_framebuffer_versions() {
+        use super::{publish, DecodedImage, Framebuffer, PixelFormat, Rect, Screen};
+        use std::{sync::{Arc, Mutex}, time::Instant};
+
+        let mut frame = Framebuffer::default();
+        frame.resize(8, 4);
+        frame.dirty = Some(Vec::new());
+        let base = frame.version;
+        let fb = Arc::new(Mutex::new(frame));
+        let image = DecodedImage::new(PixelFormat::BgrA32, 8, 4);
+        let mut last = Instant::now();
+        for changed in [
+            Rect { l: 0, t: 0, r: 0, b: 0 },
+            Rect { l: 6, t: 3, r: 7, b: 3 },
+        ] {
+            let mut dirty = Some(changed);
+            publish(&image, &fb, &mut dirty, &mut last, true);
+            assert!(dirty.is_none());
+        }
+        let frame = fb.lock().unwrap();
+        assert_eq!(frame.version, base + 2);
+        assert_eq!(frame.dirty_since(base), Some([
+            Screen { x: 0, y: 0, w: 1, h: 1 },
+            Screen { x: 6, y: 3, w: 2, h: 1 },
+        ].as_slice()));
+    }
+
     #[test]
     fn audio_takes_a_pcm_format_the_server_offers() {
         use super::{choose_pcm, AudioFormat, WaveFormat};

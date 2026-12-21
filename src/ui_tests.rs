@@ -238,6 +238,106 @@ fn opening_a_session_interrupts_the_idle_poll(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn desktop_damage_matches_full_crops_after_skipped_updates(cx: &mut TestAppContext) {
+    use crate::rfb::{Framebuffer, Screen};
+
+    fn edit(frame: &mut Framebuffer, x: u32, y: u32, blue: u8) {
+        frame.bgra[((y * frame.width + x) * 4) as usize] = blue;
+        frame.mark(Screen { x, y, w: 1, h: 1 });
+    }
+
+    fn assert_full_crop(app: &App, monitor: usize) {
+        let session = &app.sessions["c1"];
+        let frame = session.handle.as_ref().unwrap().fb.lock().unwrap();
+        let tile = session.tiles.iter().find(|tile| tile.monitor == monitor).unwrap();
+        assert_eq!(tile.image.as_bytes(0).unwrap(), frame.crop(frame.monitor_rect(monitor)));
+    }
+
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, true);
+    let (other, _other_input) = fake_mac(24, 20, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| {
+        app.settings.check_updates = false;
+        app.store.get_mut("c2").unwrap().port = other.to_string();
+    });
+    open_and_login(cx, &view, "c2");
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "two-monitor VNC picture", |app| {
+        app.sessions["c1"].monitors == 2 && !app.sessions["c1"].tiles.is_empty()
+    });
+
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        app.set_monitor(&Some("c1".into()), Mon::All);
+        app.tick(window, cx);
+        let fb = app.sessions["c1"].handle.as_ref().unwrap().fb.clone();
+        let images = |app: &App| app.sessions["c1"].tiles.iter().map(|tile| tile.image.clone()).collect::<Vec<_>>();
+        let original = images(app);
+        edit(&mut fb.lock().unwrap(), 1, 1, 31);
+        app.tick(window, cx);
+        let left_updated = images(app);
+        assert!(!std::sync::Arc::ptr_eq(&original[0], &left_updated[0]));
+        assert!(std::sync::Arc::ptr_eq(&original[1], &left_updated[1]));
+
+        app.open_connection("c2", window, cx);
+        edit(&mut fb.lock().unwrap(), 1, 18, 46);
+        app.tick(window, cx);
+        edit(&mut fb.lock().unwrap(), 22, 17, 129);
+        app.tick(window, cx);
+        assert_eq!(images(app).iter().zip(&left_updated).filter(|(a, b)| std::sync::Arc::ptr_eq(a, b)).count(), 2);
+        app.open_connection("c1", window, cx);
+        app.tick(window, cx);
+        assert_full_crop(app, 0);
+        assert_full_crop(app, 1);
+
+        // A change without history followed by tracked damage must still refresh both monitors.
+        {
+            let mut frame = fb.lock().unwrap();
+            frame.bgra[23 * 4] = 217;
+            frame.version += 1;
+            edit(&mut frame, 0, 0, 58);
+        }
+        app.tick(window, cx);
+        assert_full_crop(app, 1);
+
+        // Preserve damage on a failed handoff and force a full refresh when the buffer returns.
+        let pixels = {
+            let mut frame = fb.lock().unwrap();
+            edit(&mut frame, 0, 0, 69);
+            std::mem::take(&mut frame.bgra)
+        };
+        let before_failure = images(app);
+        app.tick(window, cx);
+        assert_eq!(fb.lock().unwrap().dirty.as_ref().unwrap().len(), 1);
+        fb.lock().unwrap().bgra = pixels;
+        app.tick(window, cx);
+        assert!(!std::sync::Arc::ptr_eq(&before_failure[1], &images(app)[1]));
+        assert_full_crop(app, 0);
+
+        app.set_monitor(&Some("c1".into()), Mon::One);
+        app.tick(window, cx);
+        edit(&mut fb.lock().unwrap(), 22, 1, 73);
+        app.tick(window, cx);
+        app.set_monitor(&Some("c1".into()), Mon::Two);
+        app.tick(window, cx);
+        assert_eq!(app.sessions["c1"].tiles.len(), 1);
+        assert_full_crop(app, 1);
+
+        // Resize with unconsumed damage while the selection stays on monitor two.
+        {
+            let mut frame = fb.lock().unwrap();
+            edit(&mut frame, 0, 0, 70);
+            frame.resize(28, 24);
+            frame.screens = vec![Screen { x: 0, y: 0, w: 14, h: 24 }, Screen { x: 14, y: 0, w: 14, h: 24 }];
+            edit(&mut frame, 15, 23, 81);
+        }
+        app.tick(window, cx);
+        assert_eq!(app.sessions["c1"].tiles[0].size, (14, 24));
+        assert_full_crop(app, 1);
+    }));
+}
+
+#[gpui::test]
 fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (port, _input) = fake_mac(24, 20, false);
