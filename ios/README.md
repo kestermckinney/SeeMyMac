@@ -147,8 +147,9 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
 
 ## Next
 
-- The built-in Tailscale node on a real iPhone: VNC and High Performance over mobile data,
-  and High Performance's frame rate through the relay compared with Wi-Fi
+- The built-in Tailscale node on a real iPhone: signing in and RDP over Wi-Fi to a computer
+  off the LAN work. Still to check: VNC, High Performance through the UDP relay (frame rate
+  compared with a direct connection), and mobile data
 
 - Check on real hardware: hardware-keyboard modifiers, trackpad mode, Mirror Display
   off (the Mac going dark and quiet), and RDP against Windows
