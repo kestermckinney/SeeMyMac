@@ -189,6 +189,36 @@ impl App {
             ).w_full().h(px(20.0)))
     }
 
+    /// A password field: dots, with an eye button at its right end that shows the password
+    /// typed so far (and hides it again). `toggle` flips the dialog's `revealed` flag.
+    pub(crate) fn password_field(&self, id: &'static str, field: Field, value: &str, placeholder: &str, revealed: bool, toggle: fn(&mut App), cx: &mut Context<Self>) -> Div {
+        let eye_id = match id { "f-pass" => "f-pass-eye", "pw-pass" => "pw-pass-eye", _ => "pass-eye" };
+        div()
+            .relative()
+            .w_full()
+            .child(self.text_field(id, field, value, placeholder, !revealed, cx).pr(px(34.0)))
+            .child(
+                div()
+                    .id(eye_id)
+                    .debug_selector(move || eye_id.to_string())
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h(px(32.0))
+                    .w(px(32.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        toggle(this);
+                        cx.notify();
+                    }))
+                    .child(svg().path(if revealed { "ui/eye-off.svg" } else { "ui/eye.svg" }).size(px(16.0)).text_color(rgb(if revealed { ACCENT_DARK } else { MUTED }))),
+            )
+    }
+
     /// The styled list shared by every dropdown and toolbar picker.
     pub(crate) fn popup_list(id: &'static str, labels: &[SharedString], current: Option<usize>, on_pick: Rc<dyn Fn(&mut App, usize)>, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut list = div()
@@ -1160,7 +1190,7 @@ impl App {
                     })
                     .child(row("Credentials", self.cycle("f-cred", &CredentialMode::ALL, d.credentials, CredentialMode::label, |c, v| c.credentials = v, cx).into_any_element()))
                     .when(d.credentials == CredentialMode::Vault, |col| {
-                        col.child(row("Password", self.text_field("f-pass", Field::Password, &form.password, if form.has_saved_password { "Saved. Type to replace it" } else { "Stored in the system keyring" }, true, cx).into_any_element()))
+                        col.child(row("Password", self.password_field("f-pass", Field::Password, &form.password, if form.has_saved_password { "Saved. Type to replace it" } else { "Stored in the system keyring" }, form.revealed, |a| if let Some(f) = a.form.as_mut() { f.revealed = !f.revealed }, cx).into_any_element()))
                     })
                     .child(self.check("c-reconnect", "Reconnect automatically if dropped", d.reconnect, |c, v| c.reconnect = v, cx))
                     .into_any_element()
@@ -1280,7 +1310,7 @@ impl App {
                     .child(label_text("User name (Apple Screen Sharing needs one)"))
                     .child(self.text_field("pw-user", Field::PwUser, &p.user, "User name", false, cx))
                     .child(label_text("Password"))
-                    .child(self.text_field("pw-pass", Field::PwPass, &p.pass, "Password", true, cx))
+                    .child(self.password_field("pw-pass", Field::PwPass, &p.pass, "Password", p.revealed, |a| if let Some(p) = a.pw.as_mut() { p.revealed = !p.revealed }, cx))
                     .child(
                         div()
                             .id("pw-save")
@@ -1565,6 +1595,8 @@ impl AssetSource for Assets {
             "ui/fullscreen.svg" => Some(include_bytes!("../assets/ui/fullscreen.svg").as_slice().into()),
             "ui/fullscreen-exit.svg" => Some(include_bytes!("../assets/ui/fullscreen-exit.svg").as_slice().into()),
             "ui/search.svg" => Some(include_bytes!("../assets/ui/search.svg").as_slice().into()),
+            "ui/eye.svg" => Some(include_bytes!("../assets/ui/eye.svg").as_slice().into()),
+            "ui/eye-off.svg" => Some(include_bytes!("../assets/ui/eye-off.svg").as_slice().into()),
             _ => None,
         })
     }

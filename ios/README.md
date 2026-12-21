@@ -1,0 +1,126 @@
+# SeeMyMac for iPhone
+
+A SwiftUI app that uses the desktop app's Rust protocol code. GPUI has no iOS backend, so
+only the protocol modules are shared. The GPUI app is behind the `desktop` Cargo feature,
+and the iPhone build turns it off.
+
+```
+ios/
+  core/            seemymac_ffi: a C interface to the shared Rust code (staticlib)
+    include/       seemymac.h + module.modulemap (imported in Swift as SeeMyMacCore)
+  SeeMyMac/        the SwiftUI app
+  project.yml      XcodeGen spec (the .xcodeproj is generated, not checked in)
+  build-core.sh    builds core for device + simulator into build/SeeMyMacCore.xcframework
+  generate.sh      build-core.sh, then xcodegen
+  make-icon.sh     renders assets/icons/seemac.svg as the app icon (in SeeMyMac/Assets.xcassets)
+```
+
+## Build
+
+Requires Xcode, Rust 1.100+ and XcodeGen (`brew install xcodegen`).
+
+```sh
+ios/generate.sh --debug     # quicker Rust rebuilds; without --debug: a release (LTO) core
+open ios/SeeMyMac.xcodeproj
+```
+
+Run `ios/build-core.sh` again after changing any Rust code.
+
+To run on an iPhone, connect it, pick it as the run destination in Xcode and press Run.
+Signing is automatic with the team in `project.yml` (2PY624KHXH); the first time, Xcode
+registers the phone and makes a development profile, and the phone asks you to trust the
+developer under Settings → General → VPN & Device Management. For speed on the phone,
+build the core with `ios/generate.sh` (without `--debug`). The simulator build is for
+Apple silicon only.
+
+Test the C interface with `cargo test -p seemymac_ffi`.
+
+The app icon is the desktop icon with square corners (iOS rounds them). After changing
+`assets/icons/seemac.svg`, run `ios/make-icon.sh` and commit the new `AppIcon.png`.
+
+## Status: milestone 1 (VNC / Screen Sharing)
+
+- Saved Macs (UserDefaults), with passwords in the Keychain
+- Connect over VNC with Apple authentication, and ask for the password again when it is rejected
+- Show the screen with Metal and pinch to zoom. Each update copies only the areas the Mac
+  changed into one texture (rfb.rs records them when the iPhone app asks). The view is the
+  size of the phone's screen, with mipmaps so a large screen stays legible when shrunk. The
+  shader is compiled at launch, so building needs no Metal toolchain download.
+- Touch input: tap to click, two-finger tap to right-click, touch and hold then drag to drag,
+  two-finger drag to scroll
+- Trackpad mode (the pointer button in the toolbar; remembered between launches). One finger
+  moves a pointer drawn over the picture, faster for quick swipes, and taps click where the
+  pointer is. Two-finger tap right-clicks, touch and hold then drag drags, and two-finger
+  drag scrolls. A zoomed-in picture scrolls to keep the pointer in view.
+- On-screen keyboard typing, with a bar above it holding ⌃ ⌥ ⇧ ⌘ (tap to hold one for the
+  next key or click, Command-click included), Esc, Tab, the arrows, forward delete,
+  Home/End, Page Up/Down and F1–F12
+- Hardware keyboards: keys are sent with their modifiers whenever the screen is showing
+  (Command → Command, Option → Option). The app claims no editing shortcuts, so Command-C,
+  Command-Z and the like should reach the Mac; iOS keeps Command-Tab and Command-Space.
+  Not yet checked with a real keyboard: XCUITest's simulated keys carry no modifiers.
+
+- Clipboard sync (per Mac, on by default). The Mac's copied text goes straight onto the
+  iPhone's clipboard. Text copied on the iPhone goes to the Mac when a session connects
+  and whenever SeeMyMac comes back to the front, if iOS says the clipboard changed. It
+  isn't checked on a timer, because each read of another app's text can bring up iOS's
+  "Allow Paste" prompt (Settings → SeeMyMac → Paste from Other Apps → Allow stops it).
+
+- Finds Macs with Screen Sharing turned on (`_rfb._tcp`) through the system's Bonjour
+  (NWBrowser, then dns_sd for the host name and IPv4 address) while the list is on screen.
+  Tap one to save it, with its `.local` host name. Macs already saved, by name, host name
+  or address, aren't offered again. This doesn't use the desktop's `discover.rs`: its
+  mdns-sd sends its own multicast, which iOS allows only with a multicast entitlement Apple
+  grants on request. The Tailscale search isn't available either (there's no Tailscale
+  command-line tool on iOS).
+
+- Apple High Performance (per Mac, the default for new ones; needs macOS 14+ on Apple
+  silicon). The protocol is the shared Rust code in hp/. HEVC video is decoded by
+  VideoToolbox (`src/hp/vt.rs`) into BGRA `CVPixelBuffer`s that never leave the GPU: the
+  renderer wraps each one as a Metal texture and blits it into its mipmapped texture.
+  Decoding is asynchronous, several pictures in flight: one 5K picture takes ~31 ms on an
+  iPhone 16 Pro Max, so one at a time can't keep up with the Mac. VideoToolbox hands back
+  its own YUV (4:4:4 for Apple's HEVC), converted to RGB on the GPU while being copied in,
+  rather than converting every picture to BGRA itself. If
+  VideoToolbox fails on 3 pictures within 30 s, the built-in software decoder takes over.
+  The Mac's sound plays through the same Audio Queue backend as on macOS
+  (`src/hp/audio_mac.rs`), with the app's audio session set to playback mixed with other
+  apps; after a phone call or another interruption it comes back by itself.
+  Unless the Mac's **Mirror Display** setting is on (it's off by default), the session
+  moves to a virtual display of its own once connected, landscape at half the phone's
+  pixel size (1434x660 on an iPhone 16 Pro Max). `screensharingd` mutes the Mac's
+  speakers only while a virtual display is in use, and blanks its screens, so this is how
+  the sound plays on the iPhone alone. A Mac at its login window keeps it on its own
+  screen: turn on Mirror Display to log in, then Options → Use Separate Display.
+  H.264 is decoded in software: on a recording of one Mac's H.264 stream, VideoToolbox
+  rejected about one slice in five (status -8969) that the software decoder took whole.
+  `SEEMYMAC_HP_VT_H264=1` tries VideoToolbox for H.264 anyway (worth trying on a real
+  iPhone, whose decoder may differ from the simulator's). Not yet: two virtual
+  displays, file copy.
+
+  The VideoToolbox tests run inside the simulator. A stream recorded with
+  `SEEMYMAC_HP_DUMP=file` replays through VideoToolbox, one line per slice, with
+  `SIMCTL_CHILD_SEEMYMAC_REPLAY=file` and `hp::vt::tests::replay -- --ignored --nocapture`.
+
+  ```sh
+  CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn <simulator id>" \
+    cargo test --no-default-features --lib --target aarch64-apple-ios-sim hp::vt
+  ```
+
+- **RDP** (Windows, or a Linux RDP server) uses the desktop's IronRDP client
+  (`src/rdp.rs`) through `smm_rdp_connect`, with changed areas kept as for VNC. The desktop
+  is sized like High Performance's separate display (landscape, half the phone's pixel
+  size); the server's sound plays here, and clipboard text syncs both ways. Tested in the
+  simulator against `tools/rdp-test-server`: the picture, clicks, typed keys and both
+  clipboard directions. Not yet: shared folders, printers, smart cards, RD Gateway,
+  RemoteApp, and following the phone's rotation.
+- Landscape on a phone: full screen, with only a keyboard button (top right). Going back
+  and the pointer and other options are in portrait.
+- Each new picture is drawn at once, and the display link runs at up to 120 Hz.
+- Options → Show Stats overlays the decoder, pictures per second, decode time and lag.
+
+## Next
+
+- Check on real hardware: hardware-keyboard modifiers, trackpad mode, Mirror Display
+  off (the Mac going dark and quiet), and RDP against Windows
+- File copy, and two virtual displays, for High Performance

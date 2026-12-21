@@ -1715,3 +1715,39 @@ fn pull_tab_position_is_kept_with_the_connection(cx: &mut TestAppContext) {
         assert_eq!(a.store.get("c1").unwrap().pull_offset, -50.0);
     });
 }
+
+#[gpui::test]
+fn eye_button_shows_and_hides_the_typed_password(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (port, _rx) = fake_mac(32, 18, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    cx.update(|window, cx| view.update(cx, |a, cx| a.open_connection("c1", window, cx)));
+    cx.simulate_input("se");
+    draw(cx);
+    let b = cx.debug_bounds("pw-pass-eye").expect("eye button beside the password");
+    cx.simulate_click(b.center(), gpui::Modifiers::default());
+    draw(cx);
+    view.read_with(cx, |a, _| {
+        assert!(a.pw.as_ref().unwrap().revealed, "shown after a click");
+        assert_eq!(a.field, crate::app::Field::PwPass, "the password field keeps the focus");
+    });
+    // Typing carries on in the shown field; a second click hides it again.
+    cx.simulate_input("cret");
+    let b = cx.debug_bounds("pw-pass-eye").unwrap();
+    cx.simulate_click(b.center(), gpui::Modifiers::default());
+    draw(cx);
+    view.read_with(cx, |a, _| {
+        let p = a.pw.as_ref().unwrap();
+        assert_eq!(p.pass, "secret");
+        assert!(!p.revealed, "hidden after a second click");
+    });
+
+    // The connection dialog's password has one too, hidden whenever the dialog opens.
+    cx.update(|window, cx| view.update(cx, |a, cx| { a.pw = None; a.new_connection_dialog(window, cx) }));
+    view.update(cx, |a, _| a.form.as_mut().unwrap().draft.credentials = CredentialMode::Vault);
+    draw(cx);
+    assert!(!view.read_with(cx, |a, _| a.form.as_ref().unwrap().revealed));
+    let b = cx.debug_bounds("f-pass-eye").expect("eye button in the connection dialog");
+    cx.simulate_click(b.center(), gpui::Modifiers::default());
+    assert!(view.read_with(cx, |a, _| a.form.as_ref().unwrap().revealed));
+}

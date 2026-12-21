@@ -481,7 +481,7 @@ impl Ctx {
         self.halt.load(Ordering::SeqCst)
     }
 
-    fn publish(&self, pic: &Picture, bgra: &mut Vec<u8>, last_size: &mut (u32, u32)) {
+    fn publish(&self, mut pic: Picture, bgra: &mut Vec<u8>, last_size: &mut (u32, u32)) {
         let (w, h) = (pic.width, pic.height);
         let layout = self.layout.lock().unwrap().clone();
         let slot = self.dual.load(Ordering::SeqCst).then_some(self.stream);
@@ -505,7 +505,17 @@ impl Ctx {
         };
         {
             let mut f = self.fb.lock().unwrap();
-            std::mem::swap(&mut f.bgra, bgra);
+            match pic.hardware.take() {
+                // Decoded on the GPU: the picture stays there.
+                Some(frame) => {
+                    f.hardware = Some(frame);
+                    f.bgra.clear();
+                }
+                None => {
+                    f.hardware = None;
+                    std::mem::swap(&mut f.bgra, bgra);
+                }
+            }
             f.width = w;
             f.height = h;
             f.logical = if (area.w, area.h) == (w, h) || area.w == 0 { (0, 0) } else { (area.w, area.h) };
@@ -544,10 +554,12 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
     // Throughput stats, logged every few seconds at debug level.
     let mut stats_at = Instant::now();
     let (mut n_pkts, mut n_pics, mut max_age, mut decoding) = (0u32, 0u32, Duration::ZERO, Duration::ZERO);
+    // The same, each second, for the app's stats overlay.
+    let mut meter = crate::rfb::StatsMeter::new();
 
     for u in &first_units {
         if let Ok(Some(p)) = dec.feed_au(u, &mut bgra) {
-            ctx.publish(&p, &mut bgra, &mut size);
+            ctx.publish(p, &mut bgra, &mut size);
         }
     }
     if dec.waiting_for_keyframe() {
@@ -574,14 +586,21 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
             stats_at = Instant::now();
             (n_pkts, n_pics, max_age, decoding) = (0, 0, Duration::ZERO, Duration::ZERO);
         }
+        if meter.due() {
+            if let Some((_, total, worst)) = dec.take_latency() {
+                meter.decoder_time(total, worst);
+            }
+            meter.publish(&ctx.fb, dec.kind());
+        }
         // Pictures decode on worker threads; collect finished ones promptly.
         match dec.poll(&mut bgra) {
             Ok(Some(p)) => {
                 n_pics += 1;
+                meter.picture();
                 if let Some(t) = frozen.take() {
                     log::info!("HP: picture resumed after {} ms", t.elapsed().as_millis());
                 }
-                ctx.publish(&p, &mut bgra, &mut size);
+                ctx.publish(p, &mut bgra, &mut size);
             }
             Ok(None) => {}
             Err(e) => {
@@ -597,7 +616,9 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                 let age = at.elapsed();
                 n_pkts += 1;
                 max_age = max_age.max(age);
+                meter.waited(age);
                 if age > MAX_PACKET_AGE {
+                    meter.dropped += 1;
                     let mut dropped = 1;
                     while packets.try_recv().is_ok() {
                         dropped += 1;
@@ -650,13 +671,13 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                     // an avcC config packet (H.264) or an in-band VPS/SPS/PPS (HEVC).
                     let mut reconfig = ctx.shared.lock().unwrap().reconfig.is_some();
                     let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-                    let nals = match &mut dec {
-                        VideoDecoder::Avc(d) => {
+                    let nals = match dec.codec() {
+                        Codec::Avc => {
                             for p in payloads.iter().filter(|p| p.first() == Some(&rtp::CONFIG_MARKER)) {
                                 if let Some((sps, pps)) = rtp::parse_avc_config(p) {
-                                    if reconfig || sps != d.sps() {
+                                    if reconfig || sps != dec.sps() {
                                         log::info!("HP: new H.264 configuration ({} byte SPS)", sps.len());
-                                        d.set_params(sps, pps);
+                                        dec.set_avc_params(sps, pps);
                                         reconfig = false;
                                         let mut sh = ctx.shared.lock().unwrap();
                                         sh.reconfig = None;
@@ -666,7 +687,7 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                             }
                             rtp::reassemble_h264(&refs)
                         }
-                        VideoDecoder::Hevc(_) => {
+                        Codec::Hevc => {
                             let nals = rtp::reassemble_h265(&refs);
                             if reconfig && nals.iter().any(|n| hevc_type(n) == 33) {
                                 log::info!("HP: new HEVC configuration");
@@ -683,13 +704,15 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                         let t = Instant::now();
                         let fed = dec.feed_au(&nals, &mut bgra);
                         decoding += t.elapsed();
+                        meter.busy(t.elapsed());
                         match fed {
                             Ok(Some(p)) => {
                                 n_pics += 1;
+                                meter.picture();
                                 if let Some(t) = frozen.take() {
                                     log::info!("HP: picture resumed after {} ms", t.elapsed().as_millis());
                                 }
-                                ctx.publish(&p, &mut bgra, &mut size)
+                                ctx.publish(p, &mut bgra, &mut size)
                             }
                             // e.g. new HEVC parameter sets without an IRAP picture yet
                             Ok(None) if dec.waiting_for_keyframe() => ctx.shared.lock().unwrap().keyframe_wanted = true,

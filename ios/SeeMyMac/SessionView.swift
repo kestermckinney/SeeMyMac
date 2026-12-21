@@ -1,0 +1,190 @@
+import SeeMyMacCore
+import SwiftUI
+
+/// Connects to one Mac and shows its screen.
+struct SessionView: View {
+    let connection: Connection
+    @Environment(ConnectionStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var session = RemoteSession()
+    @State private var keyboardShown = false
+    /// Trackpad mode (a pointer moved like a laptop's) rather than touch mode; kept for
+    /// every Mac and between launches.
+    @AppStorage("trackpadMode") private var trackpad = false
+    /// The stats overlay: decoder, pictures per second, decode time, lag.
+    @AppStorage("showStats") private var showStats = false
+    @State private var askingPassword = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    /// Landscape on a phone: the Mac's screen gets the whole display, with only a keyboard
+    /// button over it. Going back and the options are in portrait.
+    private var fullScreen: Bool { verticalSizeClass == .compact }
+    @State private var password = ""
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            RemoteScreen(session: session, keyboardShown: $keyboardShown, trackpad: trackpad)
+                // Not the keyboard's area: the picture moves up above the on-screen keyboard.
+                // Full screen it also goes under the (hidden) bars and past the safe areas.
+                .ignoresSafeArea(.container, edges: fullScreen ? .all : [.horizontal, .bottom])
+            status
+            if showStats, case .connected = session.phase {
+                StatsOverlay(stats: session.stats, shown: session.shownPerSecond, size: session.size)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if fullScreen, case .connected = session.phase {
+                Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
+                       systemImage: keyboardShown ? "keyboard.chevron.compact.down.fill" : "keyboard.fill") {
+                    keyboardShown.toggle()
+                }
+                .labelStyle(.iconOnly)
+                .font(.title3)
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(width: 44, height: 44)
+                .background(.black.opacity(0.45), in: Circle())
+                .padding(8)
+            }
+        }
+        .toolbar(fullScreen ? .hidden : .automatic, for: .navigationBar)
+        .statusBarHidden(fullScreen)
+        .persistentSystemOverlays(fullScreen ? .hidden : .automatic)
+        .navigationTitle(connection.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar {
+            if case .connected = session.phase {
+                Menu {
+                    Picker("Pointer", selection: $trackpad) {
+                        Label("Touch", systemImage: "hand.point.up.left").tag(false)
+                        Label("Trackpad", systemImage: "cursorarrow").tag(true)
+                    }
+                    Divider()
+                    Toggle("Show Stats", systemImage: "gauge.with.dots.needle.33percent", isOn: $showStats)
+                    if session.canUseOwnDisplay {
+                        Divider()
+                        // For a mirrored session, e.g. after logging in at the login window.
+                        Button("Use Separate Display", systemImage: "rectangle.on.rectangle") { session.useOwnDisplay() }
+                    }
+                } label: {
+                    Label("Options", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
+                }
+                Button(keyboardShown ? "Hide Keyboard" : "Keyboard",
+                       systemImage: keyboardShown ? "keyboard.chevron.compact.down" : "keyboard") {
+                    keyboardShown.toggle()
+                }
+            }
+        }
+        .onAppear(perform: connect)
+        .onDisappear { session.disconnect() }
+        // Back from another app, perhaps with something copied there for the Mac.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { session.sendClipboardIfChanged() }
+        }
+        .onChange(of: session.phase) { _, phase in
+            if case .disconnected(_, true) = phase {
+                password = ""
+                askingPassword = true
+            }
+        }
+        // A sheet rather than an alert, so the password field can have its eye button.
+        .sheet(isPresented: $askingPassword) {
+            NavigationStack {
+                Form {
+                    Section {
+                        PasswordField("Password", text: $password)
+                    } footer: {
+                        if case .disconnected(let reason?, _) = session.phase { Text(reason) }
+                    }
+                }
+                .navigationTitle("Sign in to \(connection.title)")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { askingPassword = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Connect") {
+                            askingPassword = false
+                            store.save(connection, password: password)
+                            connect()
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        switch session.phase {
+        case .connecting(let stage):
+            VStack(spacing: 12) {
+                ProgressView().tint(.white)
+                Text(stage).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
+            }
+            .padding()
+        case .connected:
+            EmptyView()
+        case .disconnected(let reason, _):
+            ContentUnavailableView {
+                Label("Disconnected", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+            } description: {
+                Text(reason ?? "The connection was closed.")
+            } actions: {
+                Button("Reconnect", action: connect).buttonStyle(.borderedProminent)
+            }
+            .foregroundStyle(.white)
+            .background(.black.opacity(0.7))
+        }
+    }
+
+    private func connect() {
+        keyboardShown = false
+        session.shareClipboard = connection.shareClipboard
+        session.connect(host: connection.host, port: connection.port, username: connection.username,
+                        password: Keychain.get(connection.id) ?? "", kind: connection.kind,
+                        mirrorDisplay: connection.mirrorDisplay)
+    }
+}
+
+/// How the picture is keeping up: what decodes it, how fast, and how far behind.
+struct StatsOverlay: View {
+    let stats: SmmStats
+    let shown: Double
+    let size: CGSize
+
+    private var decoder: String {
+        switch stats.decoder {
+        case Int32(SMM_DECODER_ZRLE): "VNC · ZRLE · CPU"
+        case Int32(SMM_DECODER_H264_SOFTWARE): "H.264 · software"
+        case Int32(SMM_DECODER_HEVC_SOFTWARE): "HEVC · software"
+        case Int32(SMM_DECODER_H264_GPU): "H.264 · GPU"
+        case Int32(SMM_DECODER_HEVC_GPU): "HEVC · GPU"
+        default: "—"
+        }
+    }
+
+    /// High Performance streams video over UDP; lag and dropped backlogs only apply there.
+    private var streamed: Bool { stats.decoder >= Int32(SMM_DECODER_H264_SOFTWARE) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(decoder).bold()
+            Text("\(Int(size.width))×\(Int(size.height))")
+            Text(String(format: "%.1f decoded/s · %.0f shown/s", stats.pictures_per_sec, shown))
+            Text(String(format: "decode %.1f ms (worst %.1f)", stats.decode_ms, stats.decode_ms_max))
+            if streamed {
+                Text(String(format: "behind %.0f ms · backlogs dropped %u", stats.behind_ms, stats.dropped))
+                    .foregroundStyle(stats.dropped > 0 || stats.behind_ms > 200 ? .orange : .white)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(.white)
+        .padding(8)
+        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+    }
+}

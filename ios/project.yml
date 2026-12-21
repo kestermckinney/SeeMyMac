@@ -1,0 +1,57 @@
+# XcodeGen spec for the iPhone app. Generate the project with ios/generate.sh
+# (SeeMyMac.xcodeproj is not checked in).
+name: SeeMyMac
+options:
+  bundleIdPrefix: io.github.kestermckinney
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.6.1"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "6.0"
+targets:
+  SeeMyMac:
+    type: application
+    platform: iOS
+    sources:
+      - path: SeeMyMac
+    dependencies:
+      - framework: build/SeeMyMacCore.xcframework
+        embed: false
+      # What the Rust core links (cargo rustc -- --print native-static-libs).
+      - sdk: Security.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: AudioToolbox.framework
+      - sdk: libz.tbd
+      - sdk: libiconv.tbd
+    info:
+      path: SeeMyMac/Info.plist
+      properties:
+        CFBundleDisplayName: SeeMyMac
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        CADisableMinimumFrameDurationOnPhone: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: SeeMyMac connects to Macs on your local network to show and control their screens.
+        NSBonjourServices:
+          - _rfb._tcp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.kestermckinney.SeeMyMac
+        # Paul McKinney's team (as packaging/macos/build_app.sh); Xcode manages the
+        # development certificate and provisioning profile for running on an iPhone.
+        DEVELOPMENT_TEAM: 2PY624KHXH
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        # The desktop icon, rendered by make-icon.sh into SeeMyMac/Assets.xcassets.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: false
+        # The Rust core is built for Apple-silicon simulators only (build-core.sh).
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64

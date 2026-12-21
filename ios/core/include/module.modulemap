@@ -1,0 +1,5 @@
+module SeeMyMacCore {
+    header "seemymac.h"
+    link "seemymac_ffi"
+    export *
+}
