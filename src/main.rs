@@ -15,11 +15,11 @@ fn main() {
     let platform = gpui_platform::current_platform(false);
     let platform_text = platform.text_system();
     gpui::Application::with_platform(platform).with_assets(see_my_mac::view::Assets).run(move |cx: &mut gpui::App| {
-        let store = Store::load(Store::default_path());
+        let store = measure_startup_step(launch_start, "store_load_duration", || Store::load(Store::default_path()));
         if let Some(start) = launch_start {
             App::trace_launch(start.elapsed(), "store_ready");
         }
-        let settings = Settings::load(Settings::default_path());
+        let settings = measure_startup_step(launch_start, "settings_load_duration", || Settings::load(Settings::default_path()));
         // Prefer the design's Inter font when installed; otherwise the system default.
         let font_start = launch_start.map(|_| std::time::Instant::now());
         let inter = gpui::font("Inter");
@@ -41,7 +41,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                set_window_icon(window);
+                measure_startup_step(launch_start, "window_icon_duration", || set_window_icon(window));
                 cx.new(|cx| {
                     let mut app = App::with_settings(store, settings, font, window, cx);
                     app.launch_start = launch_start;
@@ -64,6 +64,15 @@ fn main() {
         })
         .detach();
     });
+}
+
+fn measure_startup_step<T>(launch: Option<std::time::Instant>, event: &str, step: impl FnOnce() -> T) -> T {
+    let started = launch.map(|_| std::time::Instant::now());
+    let result = step();
+    if let Some(start) = started {
+        App::trace_launch(start.elapsed(), event);
+    }
+    result
 }
 
 #[cfg(target_os = "windows")]

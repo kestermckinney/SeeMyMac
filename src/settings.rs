@@ -91,6 +91,8 @@ pub struct Settings {
     pub island_opacity: u8,
     #[serde(skip)]
     path: Option<PathBuf>,
+    #[serde(skip)]
+    loaded_defaults_after_error: bool,
 }
 
 impl Default for Settings {
@@ -113,6 +115,7 @@ impl Default for Settings {
             show_toolbar: true,
             island_opacity: 100,
             path: None,
+            loaded_defaults_after_error: false,
         }
     }
 }
@@ -133,14 +136,28 @@ impl Settings {
 
     /// Load, falling back to defaults when the file is missing or unreadable.
     pub fn load(path: Option<PathBuf>) -> Self {
-        let mut s = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
-            .unwrap_or_default();
+        let mut s = Self::default();
+        if let Some(path) = &path {
+            match std::fs::read_to_string(path) {
+                Ok(text) => match serde_json::from_str::<Self>(&text) {
+                    Ok(saved) => s = saved,
+                    Err(_) => s.loaded_defaults_after_error = true,
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => s.loaded_defaults_after_error = true,
+            }
+        }
         s.island_opacity = s.island_opacity.min(100);
         s.path = path;
         s
+    }
+
+    /// Persist the check time only when the preferences were readable or absent.
+    pub(crate) fn save_update_check_time(&self) -> std::io::Result<()> {
+        if self.loaded_defaults_after_error {
+            return Ok(());
+        }
+        self.save()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -230,9 +247,18 @@ mod tests {
         assert_eq!(old.max_reconnects, 3);
         assert_eq!(old.default_proto, Proto::Apple);
         assert_eq!(old.island_opacity, 100);
+        let mut old = old;
+        old.last_update_check = 123;
+        old.save_update_check_time().unwrap();
+        let saved = Settings::load(Some(path.clone()));
+        assert_eq!((saved.max_reconnects, saved.last_update_check), (3, 123));
         // Corrupt file: defaults, not a crash.
         std::fs::write(&path, "{nope").unwrap();
-        assert_eq!(Settings::load(Some(path)).max_reconnects, 5);
+        let mut fallback = Settings::load(Some(path.clone()));
+        assert_eq!(fallback.max_reconnects, 5);
+        fallback.last_update_check = 456;
+        fallback.save_update_check_time().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{nope");
         let _ = std::fs::remove_dir_all(dir);
     }
 

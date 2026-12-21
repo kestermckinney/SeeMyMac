@@ -360,6 +360,20 @@ fn linux_update_notice_opens_the_github_project(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn startup_update_respects_the_update_preference(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for enabled in [false, true] {
+        let (view, visual) = cx.add_window_view(|window, cx| App::new(Store::default(), None, window, cx));
+        view.update(visual, |app, cx| {
+            app.settings.check_updates = enabled;
+            app.auto_update_check(cx);
+        });
+        let checked_at = view.read_with(visual, |app, _| app.settings.last_update_check);
+        assert_eq!(checked_at > 0, enabled);
+    }
+}
+
+#[gpui::test]
 fn menu_exit_closes_connected_sessions_and_quits(cx: &mut TestAppContext) {
     // Real threads (the fake Mac, the update check) wake the UI.
     cx.executor().allow_parking();

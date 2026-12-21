@@ -1429,7 +1429,11 @@ impl App {
     /// At start-up: look for an update quietly, when the setting allows.
     pub fn auto_update_check(&mut self, cx: &mut Context<Self>) {
         if self.auto_updates_on() {
+            let kickoff = self.launch_start.map(|_| Instant::now());
             self.quiet_update_check(cx);
+            if let Some(start) = kickoff {
+                Self::trace_launch(start.elapsed(), "update_kickoff_duration");
+            }
         }
     }
 
@@ -1448,7 +1452,9 @@ impl App {
 
     fn quiet_update_check(&mut self, cx: &mut Context<Self>) {
         self.settings.last_update_check = unix_now();
-        self.save_settings();
+        if let Err(error) = self.settings.save_update_check_time() {
+            log::error!("could not save automatic update check time: {error}");
+        }
         self.start_update_check(false, cx);
     }
 
