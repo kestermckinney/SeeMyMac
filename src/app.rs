@@ -191,6 +191,8 @@ pub struct Form {
     pub is_new: bool,
     pub tab: DialogTab,
     pub error: Option<String>,
+    /// The eye button: the password typed so far is shown instead of dots.
+    pub revealed: bool,
 }
 
 pub struct PwPrompt {
@@ -201,6 +203,8 @@ pub struct PwPrompt {
     /// "Save password in the credential vault" is ticked: the password is stored when it is
     /// submitted (and the connection switches to the vault); unticked forgets a saved one.
     pub save: bool,
+    /// The eye button: the password typed so far is shown instead of dots.
+    pub revealed: bool,
 }
 
 pub struct App {
@@ -932,7 +936,7 @@ impl App {
     pub fn show_password(&mut self, id: &str, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let user = self.sessions.get(id).map(|s| s.user.clone()).unwrap_or_default();
         let save = self.store.get(id).map_or(false, |c| c.credentials == model::CredentialMode::Vault);
-        self.pw = Some(PwPrompt { conn_id: id.to_string(), user, pass: String::new(), error, save });
+        self.pw = Some(PwPrompt { conn_id: id.to_string(), user, pass: String::new(), error, save, revealed: false });
         self.st.set_view(View::Password);
         self.field_cursor = None;
         self.field_anchor = None;
@@ -1138,7 +1142,7 @@ impl App {
         let mut draft = Connection::blank(id);
         self.settings.apply_defaults(&mut draft);
         self.dialog_return = View::Idle;
-        self.form = Some(Form { draft, password: String::new(), has_saved_password: false, is_new: true, tab: DialogTab::General, error: None });
+        self.form = Some(Form { draft, password: String::new(), has_saved_password: false, is_new: true, tab: DialogTab::General, error: None, revealed: false });
         self.pick = None;
         self.st.set_view(View::Dialog);
         self.field_cursor = None;
@@ -1152,7 +1156,7 @@ impl App {
         let Some(c) = self.store.get(id).cloned() else { return };
         let has_saved_password = vault::get(id).ok().flatten().is_some();
         self.dialog_return = if self.st.view == View::Manage { View::Manage } else { View::Idle };
-        self.form = Some(Form { draft: c, password: String::new(), has_saved_password, is_new: false, tab: DialogTab::General, error: None });
+        self.form = Some(Form { draft: c, password: String::new(), has_saved_password, is_new: false, tab: DialogTab::General, error: None, revealed: false });
         self.pick = None;
         self.st.set_view(View::Dialog);
         self.field_cursor = None;

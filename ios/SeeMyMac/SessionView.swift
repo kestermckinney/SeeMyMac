@@ -90,15 +90,32 @@ struct SessionView: View {
                 askingPassword = true
             }
         }
-        .alert("Sign in to \(connection.title)", isPresented: $askingPassword) {
-            SecureField("Password", text: $password)
-            Button("Cancel", role: .cancel) {}
-            Button("Connect") {
-                store.save(connection, password: password)
-                connect()
+        // A sheet rather than an alert, so the password field can have its eye button.
+        .sheet(isPresented: $askingPassword) {
+            NavigationStack {
+                Form {
+                    Section {
+                        PasswordField("Password", text: $password)
+                    } footer: {
+                        if case .disconnected(let reason?, _) = session.phase { Text(reason) }
+                    }
+                }
+                .navigationTitle("Sign in to \(connection.title)")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { askingPassword = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Connect") {
+                            askingPassword = false
+                            store.save(connection, password: password)
+                            connect()
+                        }
+                    }
+                }
             }
-        } message: {
-            if case .disconnected(let reason?, _) = session.phase { Text(reason) }
+            .presentationDetents([.medium])
         }
     }
 

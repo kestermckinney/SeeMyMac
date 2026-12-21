@@ -133,7 +133,7 @@ struct EditConnectionView: View {
                 Section(connection.kind == .rdp ? "Account" : "macOS account") {
                     TextField(connection.kind == .rdp ? "User name (or DOMAIN\\user)" : "User name", text: $connection.username)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("Password", text: $password)
+                    PasswordField("Password", text: $password)
                 }
                 Section {
                     Toggle("Share Clipboard", isOn: $connection.shareClipboard)
