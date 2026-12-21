@@ -2,7 +2,7 @@
 // Debug builds keep the console for log output.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use gpui::{prelude::*, px, size, Bounds, SharedString, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions};
+use gpui::{prelude::*, px, size, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions};
 use see_my_mac::{app::App, model::Store, settings::Settings};
 
 fn main() {
@@ -12,7 +12,9 @@ fn main() {
         App::trace_launch(std::time::Duration::ZERO, "entry");
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("see_my_mac=info")).format_timestamp_millis().init();
-    gpui_platform::application().with_assets(see_my_mac::view::Assets).run(move |cx: &mut gpui::App| {
+    let platform = gpui_platform::current_platform(false);
+    let platform_text = platform.text_system();
+    gpui::Application::with_platform(platform).with_assets(see_my_mac::view::Assets).run(move |cx: &mut gpui::App| {
         let store = Store::load(Store::default_path());
         if let Some(start) = launch_start {
             App::trace_launch(start.elapsed(), "store_ready");
@@ -20,12 +22,8 @@ fn main() {
         let settings = Settings::load(Settings::default_path());
         // Prefer the design's Inter font when installed; otherwise the system default.
         let font_start = launch_start.map(|_| std::time::Instant::now());
-        let font = cx
-            .text_system()
-            .all_font_names()
-            .into_iter()
-            .find(|n| n == "Inter")
-            .map(SharedString::from);
+        let inter = gpui::font("Inter");
+        let font = platform_text.font_id(&inter).ok().map(|_| inter.family);
         if let Some(start) = font_start {
             App::trace_launch(start.elapsed(), "font_lookup_duration");
         }
