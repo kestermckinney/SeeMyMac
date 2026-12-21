@@ -79,11 +79,20 @@ Test the C interface with `cargo test -p seemymac_ffi`.
   its own YUV (4:4:4 for Apple's HEVC), converted to RGB on the GPU while being copied in,
   rather than converting every picture to BGRA itself. If
   VideoToolbox fails on 3 pictures within 30 s, the built-in software decoder takes over.
+  The Mac's sound plays through the same Audio Queue backend as on macOS
+  (`src/hp/audio_mac.rs`), with the app's audio session set to playback mixed with other
+  apps; after a phone call or another interruption it comes back by itself.
+  Unless the Mac's **Mirror Display** setting is on (it's off by default), the session
+  moves to a virtual display of its own once connected, landscape at half the phone's
+  pixel size (1434x660 on an iPhone 16 Pro Max). `screensharingd` mutes the Mac's
+  speakers only while a virtual display is in use, and blanks its screens, so this is how
+  the sound plays on the iPhone alone. A Mac at its login window keeps it on its own
+  screen: turn on Mirror Display to log in, then Options → Use Separate Display.
   H.264 is decoded in software: on a recording of one Mac's H.264 stream, VideoToolbox
   rejected about one slice in five (status -8969) that the software decoder took whole.
   `SEEMYMAC_HP_VT_H264=1` tries VideoToolbox for H.264 anyway (worth trying on a real
-  iPhone, whose decoder may differ from the simulator's). Not yet:
-  audio, virtual displays, file copy.
+  iPhone, whose decoder may differ from the simulator's). Not yet: two virtual
+  displays, file copy.
 
   The VideoToolbox tests run inside the simulator. A stream recorded with
   `SEEMYMAC_HP_DUMP=file` replays through VideoToolbox, one line per slice, with
@@ -96,7 +105,7 @@ Test the C interface with `cargo test -p seemymac_ffi`.
 
 ## Next
 
-- High Performance audio (AudioToolbox, as on macOS), then RDP
+- RDP
 - Landscape on a phone: full screen, with the controls behind a small button
 - Each new picture is drawn at once, and the display link runs at up to 120 Hz
 - Options → Show Stats overlays the decoder, pictures per second, decode time and lag

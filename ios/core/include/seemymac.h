@@ -106,6 +106,10 @@ void smm_session_pointer(const SmmSession *session, uint16_t x, uint16_t y, uint
 void smm_session_key(const SmmSession *session, uint32_t keysym, bool down);
 void smm_session_set_clipboard(const SmmSession *session, const char *utf8);
 
+// Apple High Performance only: move the session onto a virtual display of width x height
+// pixels. The Mac blanks its own screens and mutes its speakers until the session ends.
+void smm_session_use_virtual_display(const SmmSession *session, uint32_t width, uint32_t height);
+
 // X11 keysym for one typed character or a named key ("enter", "backspace", "left", "f1"…); 0 if none.
 uint32_t smm_keysym(const char *key);
 

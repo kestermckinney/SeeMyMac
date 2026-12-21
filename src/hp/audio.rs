@@ -7,7 +7,9 @@
 //! server, including inside a Flatpak with `--socket=pulseaudio`), or failing
 //! that through `paplay`, `pw-play` or `aplay`.
 //! Windows plays through the default multimedia output using shared-mode WASAPI.
-//! macOS plays through an AudioToolbox audio queue on the default output device.
+//! macOS and iOS play through an AudioToolbox audio queue on the default output (on iOS the
+//! app sets up its audio session). When playback stalls (a device gone, or on an iPhone a
+//! phone call taking the audio), the output is reopened once a second until it plays again.
 //!
 //! Audio is best-effort: without a sound server the session carries on silently.
 
@@ -31,10 +33,10 @@ const LATENCY_MS: u32 = 60;
 #[cfg(windows)]
 #[path = "audio_windows.rs"]
 mod platform;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[path = "audio_mac.rs"]
 mod platform;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
 #[path = "audio_pulse.rs"]
 mod platform;
 use platform::Output;
@@ -76,6 +78,20 @@ impl Aac {
 }
 
 /// Feeds decrypted audio units to the decoder thread; dropped on session end.
+/// Open the output again after playback stalled, trying once a second and discarding the
+/// remote audio meanwhile. None once the session stops.
+fn reopen(rx: &Receiver<Vec<u8>>, stop: &AtomicBool) -> Option<Output> {
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+        while rx.try_recv().is_ok() {}
+        if let Some(sink) = Output::open() {
+            log::info!("HP audio: playback resumed");
+            return Some(sink);
+        }
+    }
+    None
+}
+
 pub struct Audio {
     tx: SyncSender<Vec<u8>>,
     thread: Option<JoinHandle<()>>,
@@ -129,8 +145,12 @@ impl Audio {
                     }
                     let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
                     if !sink.write(&bytes, &s2) {
-                        log::warn!("HP audio: playback stopped");
-                        break;
+                        log::warn!("HP audio: playback stopped; trying again every second");
+                        drop(sink);
+                        match reopen(&rx, &s2) {
+                            Some(s) => sink = s,
+                            None => return,
+                        }
                     }
                 }
                 drop(sink);

@@ -61,6 +61,11 @@ struct SessionView: View {
                     }
                     Divider()
                     Toggle("Show Stats", systemImage: "gauge.with.dots.needle.33percent", isOn: $showStats)
+                    if session.canUseOwnDisplay {
+                        Divider()
+                        // For a mirrored session, e.g. after logging in at the login window.
+                        Button("Use Separate Display", systemImage: "rectangle.on.rectangle") { session.useOwnDisplay() }
+                    }
                 } label: {
                     Label("Options", systemImage: trackpad ? "cursorarrow" : "hand.point.up.left")
                 }
@@ -124,7 +129,8 @@ struct SessionView: View {
         keyboardShown = false
         session.shareClipboard = connection.shareClipboard
         session.connect(host: connection.host, port: connection.port, username: connection.username,
-                        password: Keychain.get(connection.id) ?? "", highPerformance: connection.highPerformance)
+                        password: Keychain.get(connection.id) ?? "", highPerformance: connection.highPerformance,
+                        mirrorDisplay: connection.mirrorDisplay)
     }
 }
 

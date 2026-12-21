@@ -112,7 +112,16 @@ struct EditConnectionView: View {
                 } footer: {
                     Text(connection.highPerformance
                          ? "Smooth video, decoded by this iPhone's GPU. Needs macOS 14 or later on a Mac with Apple silicon."
-                         : "Works with any Mac, and with other VNC servers.")
+                         : "Works with any Mac, and with other VNC servers. Shows the Mac's own screen.")
+                }
+                if connection.highPerformance {
+                    Section {
+                        Toggle("Mirror Display", isOn: $connection.mirrorDisplay)
+                    } footer: {
+                        Text(connection.mirrorDisplay
+                             ? "Shows the Mac's own screen. The Mac's screen stays on and its sound plays on both."
+                             : "The Mac gives this iPhone a display of its own, sized for the phone. While you're connected, the Mac's screens go dark and its sound plays only here. Turn on Mirror Display to log in at a Mac's login window.")
+                    }
                 }
                 Section("macOS account") {
                     TextField("User name", text: $connection.username)

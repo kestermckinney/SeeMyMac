@@ -13,6 +13,9 @@ struct Connection: Codable, Identifiable, Hashable {
     var shareClipboard = true
     /// Apple High Performance (macOS 14+ on Apple silicon) rather than standard VNC.
     var highPerformance = true
+    /// High Performance only: show the Mac's own screen. Off, the session gets a display of
+    /// its own sized for this iPhone, and the Mac blanks its screens and mutes its speakers.
+    var mirrorDisplay = false
 
     var title: String { name.isEmpty ? host : name }
 }
@@ -30,6 +33,7 @@ extension Connection {
         shareClipboard = try c.decodeIfPresent(Bool.self, forKey: .shareClipboard) ?? d.shareClipboard
         // Saved before High Performance existed: they connected with VNC, so keep that.
         highPerformance = try c.decodeIfPresent(Bool.self, forKey: .highPerformance) ?? false
+        mirrorDisplay = try c.decodeIfPresent(Bool.self, forKey: .mirrorDisplay) ?? d.mirrorDisplay
     }
 }
 

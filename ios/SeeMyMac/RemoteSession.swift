@@ -35,6 +35,13 @@ final class RemoteSession {
     @ObservationIgnored private static var clipSeen = -1
 
     @ObservationIgnored private var raw: OpaquePointer?
+    /// The virtual display (in pixels) to move to once connected; nil to stay on the
+    /// Mac's own screen.
+    @ObservationIgnored private var pendingDisplay: (width: UInt32, height: UInt32)?
+    /// The session is on a virtual display of its own.
+    private(set) var onOwnDisplay = false
+    /// The audio session was started for this connection.
+    @ObservationIgnored private var playsAudio = false
     @ObservationIgnored private var link: CADisplayLink?
     @ObservationIgnored private var buttons: UInt8 = 0
 
@@ -42,13 +49,18 @@ final class RemoteSession {
         disconnect()
     }
 
-    func connect(host: String, port: Int, username: String, password: String, highPerformance: Bool) {
+    func connect(host: String, port: Int, username: String, password: String, highPerformance: Bool, mirrorDisplay: Bool = true) {
         disconnect()
         clipSynced = nil
+        onOwnDisplay = false
+        pendingDisplay = highPerformance && !mirrorDisplay ? Self.ownDisplaySize() : nil
         phase = .connecting("Starting…")
         size = .zero
         lastPointer = nil
         renderer?.reset()
+        // High Performance carries the Mac's sound.
+        if highPerformance { AudioSession.start() }
+        playsAudio = highPerformance
         raw = highPerformance
             ? smm_hp_connect(host, UInt16(clamping: port), username, password)
             : smm_vnc_connect(host, UInt16(clamping: port), username, password)
@@ -61,7 +73,36 @@ final class RemoteSession {
         self.link = link
     }
 
+    /// High Performance, still showing the Mac's own screen.
+    var canUseOwnDisplay: Bool {
+        if case .connected = phase { return playsAudio && !onOwnDisplay }
+        return false
+    }
+
+    /// Move a High Performance session onto a display of its own, sized for this iPhone.
+    /// The Mac blanks its own screens and mutes its speakers until the session ends.
+    func useOwnDisplay() {
+        guard let raw, playsAudio, !onOwnDisplay else { return }
+        let size = pendingDisplay ?? Self.ownDisplaySize()
+        pendingDisplay = nil
+        Log.screen.info("Moving to a \(size.width)x\(size.height) display of its own")
+        smm_session_use_virtual_display(raw, size.width, size.height)
+        onOwnDisplay = true
+    }
+
+    /// Landscape, at half this iPhone's pixel resolution: the Mac draws at 1x, so a Mac
+    /// pixel is two of the phone's, which keeps its text readable (2868x1320 → 1434x660).
+    private static func ownDisplaySize() -> (width: UInt32, height: UInt32) {
+        let native = UIScreen.main.nativeBounds.size
+        let even = { (v: CGFloat) in UInt32(max(320, (v / 2).rounded()) / 2) * 2 }
+        return (even(max(native.width, native.height)), even(min(native.width, native.height)))
+    }
+
     func disconnect() {
+        if playsAudio {
+            AudioSession.stop()
+            playsAudio = false
+        }
         releaseKeys()
         link?.invalidate()
         link = nil
@@ -238,6 +279,8 @@ final class RemoteSession {
                 Log.screen.info("Connected: \(ev.width)x\(ev.height)")
                 phase = .connected(name: text ?? "")
                 sendClipboardIfChanged()
+                // HP starts on the Mac's own screen; move to this iPhone's display once.
+                if pendingDisplay != nil { useOwnDisplay() }
             case Int32(SMM_EVENT_DISCONNECTED), Int32(SMM_EVENT_SESSION_ENDED):
                 Log.screen.info("Disconnected: \(text ?? "closed", privacy: .public)")
                 phase = .disconnected(reason: text, loginRejected: ev.login_rejected)

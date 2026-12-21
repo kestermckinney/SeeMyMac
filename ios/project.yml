@@ -25,6 +25,7 @@ targets:
       - sdk: VideoToolbox.framework
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
+      - sdk: AudioToolbox.framework
       - sdk: libz.tbd
       - sdk: libiconv.tbd
     info:

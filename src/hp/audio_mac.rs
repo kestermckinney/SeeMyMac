@@ -1,5 +1,6 @@
-//! macOS output through an AudioToolbox audio queue on the default output device (it follows
-//! the device chosen in System Settings > Sound). The queue's own thread pulls 20 ms buffers
+//! macOS and iOS output through an AudioToolbox audio queue on the default output device (on
+//! macOS it follows the device chosen in System Settings > Sound; on iOS, the route the app's
+//! audio session has). The queue's own thread pulls 20 ms buffers
 //! from a small byte ring that `write` fills; when the ring runs dry it plays silence, so the
 //! queue never stops for a gap in the remote audio.
 
@@ -104,11 +105,11 @@ impl Output {
     pub(super) fn open() -> Option<Self> {
         match Self::try_open() {
             Ok(o) => {
-                log::info!("HP audio: playing through macOS Audio Queue (48 kHz stereo)");
+                log::info!("HP audio: playing through an Audio Queue (48 kHz stereo)");
                 Some(o)
             }
             Err(e) => {
-                log::warn!("HP audio: macOS audio output unavailable: {e}");
+                log::warn!("HP audio: audio output unavailable: {e}");
                 None
             }
         }

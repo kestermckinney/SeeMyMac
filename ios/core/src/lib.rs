@@ -117,7 +117,8 @@ pub extern "C" fn smm_hp_connect(host: *const c_char, port: u16, username: *cons
         port,
         username: text(username),
         password: text(password),
-        // Only used for a virtual display, which the iPhone doesn't ask for.
+        // The session starts on the Mac's own screen; smm_session_use_virtual_display
+        // moves it to a virtual display of its own size later.
         width: 0,
         height: 0,
         virtual_display: false,
@@ -324,6 +325,16 @@ pub extern "C" fn smm_session_pointer(s: *const SmmSession, x: u16, y: u16, butt
 pub extern "C" fn smm_session_key(s: *const SmmSession, keysym: u32, down: bool) {
     if let Some(s) = session(s) {
         s.handle.send(Input::Key { keysym, down });
+    }
+}
+
+/// Apple High Performance only: move the session onto a virtual display of
+/// `width`x`height` pixels. The Mac blanks its own screens and mutes its speakers
+/// until the session ends. Ignored by VNC.
+#[no_mangle]
+pub extern "C" fn smm_session_use_virtual_display(s: *const SmmSession, width: u32, height: u32) {
+    if let Some(s) = session(s) {
+        s.handle.send(Input::UseVirtualDisplay { width, height });
     }
 }
 
