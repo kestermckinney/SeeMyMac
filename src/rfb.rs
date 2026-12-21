@@ -216,7 +216,7 @@ impl Framebuffer {
     }
 
     /// Record a changed area, when changes are kept.
-    fn mark(&mut self, r: Screen) {
+    pub(crate) fn mark(&mut self, r: Screen) {
         let Some(d) = &mut self.dirty else { return };
         if d.len() < MAX_DIRTY {
             d.push(r);

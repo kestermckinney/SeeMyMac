@@ -42,6 +42,8 @@ final class RemoteSession {
     private(set) var onOwnDisplay = false
     /// The audio session was started for this connection.
     @ObservationIgnored private var playsAudio = false
+    /// An Apple High Performance session (which can move to a display of its own).
+    @ObservationIgnored private var isHighPerformance = false
     @ObservationIgnored private var link: CADisplayLink?
     @ObservationIgnored private var buttons: UInt8 = 0
 
@@ -49,21 +51,28 @@ final class RemoteSession {
         disconnect()
     }
 
-    func connect(host: String, port: Int, username: String, password: String, highPerformance: Bool, mirrorDisplay: Bool = true) {
+    func connect(host: String, port: Int, username: String, password: String, kind: Connection.Kind, mirrorDisplay: Bool = true) {
         disconnect()
         clipSynced = nil
         onOwnDisplay = false
-        pendingDisplay = highPerformance && !mirrorDisplay ? Self.ownDisplaySize() : nil
+        isHighPerformance = kind == .highPerformance
+        pendingDisplay = isHighPerformance && !mirrorDisplay ? Self.ownDisplaySize() : nil
         phase = .connecting("Starting…")
         size = .zero
         lastPointer = nil
         renderer?.reset()
-        // High Performance carries the Mac's sound.
-        if highPerformance { AudioSession.start() }
-        playsAudio = highPerformance
-        raw = highPerformance
-            ? smm_hp_connect(host, UInt16(clamping: port), username, password)
-            : smm_vnc_connect(host, UInt16(clamping: port), username, password)
+        // High Performance and RDP carry the remote computer's sound.
+        playsAudio = kind != .screenSharing
+        if playsAudio { AudioSession.start() }
+        let port = UInt16(clamping: port)
+        switch kind {
+        case .highPerformance: raw = smm_hp_connect(host, port, username, password)
+        case .screenSharing: raw = smm_vnc_connect(host, port, username, password)
+        case .rdp:
+            // A desktop of its own, the same shape as High Performance's.
+            let size = Self.ownDisplaySize()
+            raw = smm_rdp_connect(host, port, username, password, size.width, size.height, true, shareClipboard)
+        }
         let link = CADisplayLink(target: DisplayLinkTarget { [weak self] in self?.tick() }, selector: #selector(DisplayLinkTarget.fire))
         // As often as the screen refreshes (120 Hz with ProMotion; Info.plist's
         // CADisableMinimumFrameDurationOnPhone lifts iPhone's 60 Hz cap): a new picture waits
@@ -75,14 +84,14 @@ final class RemoteSession {
 
     /// High Performance, still showing the Mac's own screen.
     var canUseOwnDisplay: Bool {
-        if case .connected = phase { return playsAudio && !onOwnDisplay }
+        if case .connected = phase { return isHighPerformance && !onOwnDisplay }
         return false
     }
 
     /// Move a High Performance session onto a display of its own, sized for this iPhone.
     /// The Mac blanks its own screens and mutes its speakers until the session ends.
     func useOwnDisplay() {
-        guard let raw, playsAudio, !onOwnDisplay else { return }
+        guard let raw, isHighPerformance, !onOwnDisplay else { return }
         let size = pendingDisplay ?? Self.ownDisplaySize()
         pendingDisplay = nil
         Log.screen.info("Moving to a \(size.width)x\(size.height) display of its own")

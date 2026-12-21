@@ -129,7 +129,7 @@ struct SessionView: View {
         keyboardShown = false
         session.shareClipboard = connection.shareClipboard
         session.connect(host: connection.host, port: connection.port, username: connection.username,
-                        password: Keychain.get(connection.id) ?? "", highPerformance: connection.highPerformance,
+                        password: Keychain.get(connection.id) ?? "", kind: connection.kind,
                         mirrorDisplay: connection.mirrorDisplay)
     }
 }
@@ -152,7 +152,7 @@ struct StatsOverlay: View {
     }
 
     /// High Performance streams video over UDP; lag and dropped backlogs only apply there.
-    private var streamed: Bool { stats.decoder != Int32(SMM_DECODER_ZRLE) }
+    private var streamed: Bool { stats.decoder >= Int32(SMM_DECODER_H264_SOFTWARE) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {

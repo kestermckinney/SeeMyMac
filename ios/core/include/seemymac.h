@@ -48,6 +48,10 @@ void smm_init_logging(SmmLogSink sink, bool debug);
 SmmSession *smm_vnc_connect(const char *host, uint16_t port, const char *username, const char *password);
 // Apple High Performance (macOS 14+ on Apple silicon): the Mac's own screen, decoded on the
 // GPU on iOS (see smm_session_copy_hardware_frame).
+// RDP (Windows, or a Linux RDP server) for a width x height desktop. username: user,
+// DOMAIN\user or user@domain.
+SmmSession *smm_rdp_connect(const char *host, uint16_t port, const char *username, const char *password,
+                            uint32_t width, uint32_t height, bool audio, bool clipboard);
 SmmSession *smm_hp_connect(const char *host, uint16_t port, const char *username, const char *password);
 void smm_session_close(const SmmSession *session);
 void smm_session_free(SmmSession *session);

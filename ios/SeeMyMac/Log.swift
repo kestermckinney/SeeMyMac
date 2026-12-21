@@ -24,7 +24,9 @@ enum Log {
             switch level {
             case 1: Log.core.error("\(target, privacy: .public): \(message, privacy: .public)")
             case 2: Log.core.warning("\(target, privacy: .public): \(message, privacy: .public)")
-            case 3: Log.core.info("\(target, privacy: .public): \(message, privacy: .public)")
+            // Notice, not info: an iPhone only keeps notice and above, and these are what a
+            // collected log needs to show (formats agreed, codec chosen, why a session ended).
+            case 3: Log.core.notice("\(target, privacy: .public): \(message, privacy: .public)")
             default: Log.core.debug("\(target, privacy: .public): \(message, privacy: .public)")
             }
         }, debug)

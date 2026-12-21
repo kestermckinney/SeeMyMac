@@ -103,9 +103,19 @@ Test the C interface with `cargo test -p seemymac_ffi`.
     cargo test --no-default-features --lib --target aarch64-apple-ios-sim hp::vt
   ```
 
+- **RDP** (Windows, or a Linux RDP server) uses the desktop's IronRDP client
+  (`src/rdp.rs`) through `smm_rdp_connect`, with changed areas kept as for VNC. The desktop
+  is sized like High Performance's separate display (landscape, half the phone's pixel
+  size); the server's sound plays here, and clipboard text syncs both ways. Tested in the
+  simulator against `tools/rdp-test-server`: the picture, clicks, typed keys and both
+  clipboard directions. Not yet: shared folders, printers, smart cards, RD Gateway,
+  RemoteApp, and following the phone's rotation.
+- Landscape on a phone: full screen, with the controls behind a small button.
+- Each new picture is drawn at once, and the display link runs at up to 120 Hz.
+- Options → Show Stats overlays the decoder, pictures per second, decode time and lag.
+
 ## Next
 
-- RDP
-- Landscape on a phone: full screen, with the controls behind a small button
-- Each new picture is drawn at once, and the display link runs at up to 120 Hz
-- Options → Show Stats overlays the decoder, pictures per second, decode time and lag
+- Check on real hardware: hardware-keyboard modifiers, trackpad mode, Mirror Display
+  off (the Mac going dark and quiet), and RDP against Windows
+- File copy, and two virtual displays, for High Performance

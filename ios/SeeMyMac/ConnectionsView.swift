@@ -26,7 +26,7 @@ struct ConnectionsView: View {
                         NavigationLink(value: c) {
                             VStack(alignment: .leading) {
                                 Text(c.title).font(.headline)
-                                Text(c.port == 5900 ? c.host : "\(c.host):\(c.port)")
+                                Text((c.port == c.kind.defaultPort ? c.host : "\(c.host):\(c.port)") + (c.kind == .rdp ? " · RDP" : ""))
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
                         }
@@ -105,14 +105,21 @@ struct EditConnectionView: View {
                         .keyboardType(.numberPad)
                 }
                 Section {
-                    Picker("Connection", selection: $connection.highPerformance) {
-                        Text("High Performance").tag(true)
-                        Text("Standard (VNC)").tag(false)
+                    Picker("Connection", selection: $connection.kind) {
+                        Text("High Performance").tag(Connection.Kind.highPerformance)
+                        Text("Standard (VNC)").tag(Connection.Kind.screenSharing)
+                        Text("Remote Desktop (RDP)").tag(Connection.Kind.rdp)
+                    }
+                    .onChange(of: connection.kind) { old, new in
+                        // Follow the protocol's usual port unless one was typed in.
+                        if connection.port == old.defaultPort { connection.port = new.defaultPort }
                     }
                 } footer: {
-                    Text(connection.highPerformance
-                         ? "Smooth video, decoded by this iPhone's GPU. Needs macOS 14 or later on a Mac with Apple silicon."
-                         : "Works with any Mac, and with other VNC servers. Shows the Mac's own screen.")
+                    switch connection.kind {
+                    case .highPerformance: Text("Smooth video, decoded by this iPhone's GPU. Needs macOS 14 or later on a Mac with Apple silicon.")
+                    case .screenSharing: Text("Works with any Mac, and with other VNC servers. Shows the Mac's own screen.")
+                    case .rdp: Text("Windows, or a Linux RDP server. You get a desktop of its own sized for this iPhone, and its sound plays here.")
+                    }
                 }
                 if connection.highPerformance {
                     Section {
@@ -123,18 +130,18 @@ struct EditConnectionView: View {
                              : "The Mac gives this iPhone a display of its own, sized for the phone. While you're connected, the Mac's screens go dark and its sound plays only here. Turn on Mirror Display to log in at a Mac's login window.")
                     }
                 }
-                Section("macOS account") {
-                    TextField("User name", text: $connection.username)
+                Section(connection.kind == .rdp ? "Account" : "macOS account") {
+                    TextField(connection.kind == .rdp ? "User name (or DOMAIN\\user)" : "User name", text: $connection.username)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("Password", text: $password)
                 }
                 Section {
                     Toggle("Share Clipboard", isOn: $connection.shareClipboard)
                 } footer: {
-                    Text("Text copied on the Mac can be pasted on this iPhone, and text copied here is sent to the Mac when you connect or return to SeeMyMac. iOS may ask you to allow pasting.")
+                    Text("Text copied on the remote computer can be pasted on this iPhone, and text copied here is sent to it when you connect or return to SeeMyMac. iOS may ask you to allow pasting.")
                 }
             }
-            .navigationTitle(connection.host.isEmpty ? "New Mac" : connection.title)
+            .navigationTitle(connection.host.isEmpty ? "New Connection" : connection.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }

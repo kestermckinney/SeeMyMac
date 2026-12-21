@@ -2,8 +2,19 @@ import Foundation
 import Observation
 import Security
 
-/// A saved Mac. The password is kept in the Keychain, never here.
+/// A saved computer. The password is kept in the Keychain, never here.
 struct Connection: Codable, Identifiable, Hashable {
+    enum Kind: String, Codable, CaseIterable {
+        /// Apple High Performance (macOS 14+ on Apple silicon).
+        case highPerformance
+        /// Standard VNC: macOS Screen Sharing, or any VNC server.
+        case screenSharing
+        /// Windows Remote Desktop, or a Linux RDP server.
+        case rdp
+
+        var defaultPort: Int { self == .rdp ? 3389 : 5900 }
+    }
+
     var id = UUID()
     var name = ""
     var host = ""
@@ -11,16 +22,18 @@ struct Connection: Codable, Identifiable, Hashable {
     var username = ""
     /// Keep this iPhone's clipboard text and the Mac's in step.
     var shareClipboard = true
-    /// Apple High Performance (macOS 14+ on Apple silicon) rather than standard VNC.
-    var highPerformance = true
+    var kind = Kind.highPerformance
     /// High Performance only: show the Mac's own screen. Off, the session gets a display of
     /// its own sized for this iPhone, and the Mac blanks its screens and mutes its speakers.
     var mirrorDisplay = false
 
     var title: String { name.isEmpty ? host : name }
+    var highPerformance: Bool { kind == .highPerformance }
 }
 
 extension Connection {
+    private enum LegacyKeys: String, CodingKey { case highPerformance }
+
     // Connections saved before a field existed load with its default.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -31,8 +44,13 @@ extension Connection {
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? d.port
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? d.username
         shareClipboard = try c.decodeIfPresent(Bool.self, forKey: .shareClipboard) ?? d.shareClipboard
-        // Saved before High Performance existed: they connected with VNC, so keep that.
-        highPerformance = try c.decodeIfPresent(Bool.self, forKey: .highPerformance) ?? false
+        if let k = try c.decodeIfPresent(Kind.self, forKey: .kind) {
+            kind = k
+        } else {
+            // Saved before RDP: a High Performance switch, or (older still) plain VNC.
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            kind = try legacy.decodeIfPresent(Bool.self, forKey: .highPerformance) == true ? .highPerformance : .screenSharing
+        }
         mirrorDisplay = try c.decodeIfPresent(Bool.self, forKey: .mirrorDisplay) ?? d.mirrorDisplay
     }
 }

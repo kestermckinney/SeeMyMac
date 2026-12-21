@@ -413,6 +413,7 @@ fn dial(
     // Windows only starts device redirection (drives, printers) when the audio channel is declared too,
     // so when redirection is wanted but audio is not (or cannot play), a silent channel stands in.
     let wants_devices = cfg.share_folder.is_some() || cfg.printer || cfg.smartcard;
+    let declares_audio = audio.is_some();
     match audio {
         Some(opening) => conn = conn.with_static_channel(Rdpsnd::new(Box::new(Sound::new(opening)))),
         None if wants_devices => conn = conn.with_static_channel(Rdpsnd::new(Box::new(ironrdp_rdpsnd::client::NoopRdpsndBackend))),
@@ -422,8 +423,12 @@ fn dial(
         let backend = Clip { tx: clip_tx.clone(), events: ev.clone(), state: clip_state.clone(), tmp: std::env::temp_dir().to_string_lossy().into_owned() };
         conn = conn.with_static_channel(Cliprdr::new(Box::new(backend)));
     }
-    if let Some(r) = redirection(cfg)? {
-        conn = conn.with_static_channel(r);
+    // The reverse holds too: Windows sends no sound on the audio channel unless device
+    // redirection is declared as well, so with nothing to redirect an empty one stands in.
+    match redirection(cfg)? {
+        Some(r) => conn = conn.with_static_channel(r),
+        None if declares_audio => conn = conn.with_static_channel(RdpdrChannel(Rdpdr::new(Box::new(ironrdp_rdpdr::backend::noop::NoopRdpdrBackend), "SeeMyMac".to_owned()))),
+        None => {}
     }
 
     // A redirect carrying an encrypted one-time password (GNOME Remote Desktop hands a login
@@ -958,6 +963,7 @@ fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Optio
             px[3] = 255;
         }
     }
+    f.mark(Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 });
     f.version += 1;
     f.wake();
 }
@@ -1547,7 +1553,9 @@ impl RdpsndClientHandler for Sound {
 
     fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
         self.waves += 1;
-        if self.waves == 1 || self.waves % 500 == 0 {
+        if self.waves == 1 {
+            log::info!("RDP audio: the first sound arrived ({} bytes)", data.len());
+        } else if self.waves % 500 == 0 {
             log::debug!("RDP audio: {} wave blocks received ({} bytes in the latest)", self.waves, data.len());
         }
         if let Some(rx) = &self.opening {

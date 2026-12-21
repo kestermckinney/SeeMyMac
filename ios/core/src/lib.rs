@@ -107,6 +107,21 @@ pub extern "C" fn smm_vnc_connect(host: *const c_char, port: u16, username: *con
     Box::into_raw(Box::new(SmmSession { handle }))
 }
 
+/// Start an RDP connection (Windows, or a Linux RDP server) on a background thread, for a
+/// desktop of `width`x`height` pixels. `username` may be `user`, `DOMAIN\user` or
+/// `user@domain`. Free with [`smm_session_free`].
+#[no_mangle]
+pub extern "C" fn smm_rdp_connect(host: *const c_char, port: u16, username: *const c_char, password: *const c_char, width: u32, height: u32, audio: bool, clipboard: bool) -> *mut SmmSession {
+    let mut cfg = see_my_mac::rdp::Config::new(text(host), port, text(username), text(password));
+    cfg.width = width;
+    cfg.height = height;
+    cfg.audio = audio;
+    cfg.clipboard = clipboard;
+    let handle = see_my_mac::rdp::connect(cfg);
+    handle.fb.lock().unwrap().dirty = Some(Vec::new());
+    Box::into_raw(Box::new(SmmSession { handle }))
+}
+
 /// Start an Apple High Performance connection (macOS 14 or later on Apple silicon) on a
 /// background thread. It streams the Mac's own screen; on iOS the video is decoded on the
 /// GPU (see [`smm_session_copy_hardware_frame`]). Free with [`smm_session_free`].
