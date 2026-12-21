@@ -4,8 +4,9 @@ import QuartzCore
 import SeeMyMacCore
 import UIKit
 
-/// One VNC connection, driven from the display link: each tick drains the core's
-/// events and hands the picture's changed areas to the screen's renderer.
+/// One connection (VNC, High Performance or RDP), driven from the display link: each tick
+/// drains the core's events and hands the picture's changed areas to the screen's renderer.
+/// Owned by SessionManager, so it lives on while its screen isn't showing.
 @MainActor @Observable
 final class RemoteSession {
     enum Phase: Equatable {
@@ -23,8 +24,13 @@ final class RemoteSession {
     private(set) var shownPerSecond = 0.0
     @ObservationIgnored private var statsAt = Date()
 
-    /// The view drawing the picture; it is fed on each tick.
-    @ObservationIgnored weak var renderer: ScreenRenderer?
+    /// The view drawing the picture, while the session's screen is showing; it is fed on
+    /// each tick. Without one (back at the list) the display link only drains events, so it
+    /// runs slowly.
+    @ObservationIgnored weak var renderer: ScreenRenderer? {
+        didSet { if renderer != nil { setLinkRate(drawing: true) } }
+    }
+    @ObservationIgnored private var linkDrawing = true
     /// Keep the iPhone's clipboard text and the Mac's in step (the connection's setting).
     @ObservationIgnored var shareClipboard = true
     /// The clipboard text both sides last agreed on, so a change is sent once and the
@@ -40,8 +46,6 @@ final class RemoteSession {
     @ObservationIgnored private var pendingDisplay: (width: UInt32, height: UInt32)?
     /// The session is on a virtual display of its own.
     private(set) var onOwnDisplay = false
-    /// The audio session was started for this connection.
-    @ObservationIgnored private var playsAudio = false
     /// An Apple High Performance session (which can move to a display of its own).
     @ObservationIgnored private var isHighPerformance = false
     @ObservationIgnored private var link: CADisplayLink?
@@ -61,9 +65,6 @@ final class RemoteSession {
         size = .zero
         lastPointer = nil
         renderer?.reset()
-        // High Performance and RDP carry the remote computer's sound.
-        playsAudio = kind != .screenSharing
-        if playsAudio { AudioSession.start() }
         let port = UInt16(clamping: port)
         switch kind {
         case .highPerformance: raw = smm_hp_connect(host, port, username, password)
@@ -74,12 +75,25 @@ final class RemoteSession {
             raw = smm_rdp_connect(host, port, username, password, size.width, size.height, true, shareClipboard)
         }
         let link = CADisplayLink(target: DisplayLinkTarget { [weak self] in self?.tick() }, selector: #selector(DisplayLinkTarget.fire))
-        // As often as the screen refreshes (120 Hz with ProMotion; Info.plist's
-        // CADisableMinimumFrameDurationOnPhone lifts iPhone's 60 Hz cap): a new picture waits
-        // at most one refresh before it is drawn.
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.link = link
+        setLinkRate(drawing: renderer != nil, force: true)
+    }
+
+    /// Drawing: as often as the screen refreshes (120 Hz with ProMotion; Info.plist's
+    /// CADisableMinimumFrameDurationOnPhone lifts iPhone's 60 Hz cap), so a new picture
+    /// waits at most one refresh. Not drawing: a few times a second, for events.
+    private func setLinkRate(drawing: Bool, force: Bool = false) {
+        guard let link, force || drawing != linkDrawing else { return }
+        linkDrawing = drawing
+        link.preferredFrameRateRange = drawing
+            ? CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            : CAFrameRateRange(minimum: 4, maximum: 10, preferred: 10)
+    }
+
+    var isDisconnected: Bool {
+        if case .disconnected = phase { return true }
+        return false
     }
 
     /// High Performance, still showing the Mac's own screen.
@@ -108,10 +122,6 @@ final class RemoteSession {
     }
 
     func disconnect() {
-        if playsAudio {
-            AudioSession.stop()
-            playsAudio = false
-        }
         releaseKeys()
         link?.invalidate()
         link = nil
@@ -278,6 +288,20 @@ final class RemoteSession {
             stats = smm_session_stats(raw)
             shownPerSecond = Double(renderer?.takeDraws() ?? 0) / elapsed
         }
+        poll()
+        if let renderer {
+            let now = renderer.update(from: raw)
+            if now != size { size = now }
+        } else {
+            setLinkRate(drawing: false)
+        }
+    }
+
+    /// Take the session's events: progress, the end of the connection, clipboard text.
+    /// The display link does this on each tick; in the background, where it doesn't run,
+    /// SessionManager does.
+    func poll() {
+        guard let raw else { return }
         var ev = SmmEvent()
         while smm_session_poll_event(raw, &ev) {
             let text = ev.text.map { String(cString: $0) }
@@ -298,10 +322,6 @@ final class RemoteSession {
             case Int32(SMM_EVENT_CLIPBOARD): if let text { receivedClipboard(text) }
             default: break
             }
-        }
-        if let renderer {
-            let now = renderer.update(from: raw)
-            if now != size { size = now }
         }
     }
 }

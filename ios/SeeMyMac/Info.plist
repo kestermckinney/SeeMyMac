@@ -28,6 +28,10 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SeeMyMac connects to Macs on your local network to show and control their screens.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchScreen</key>

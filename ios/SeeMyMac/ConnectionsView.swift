@@ -2,9 +2,11 @@ import SwiftUI
 
 /// The saved Macs, then the Macs Bonjour finds on the local network, then the computers on the
 /// tailnet (with the built-in Tailscale node signed in). Tap a saved Mac to connect; tap a found
-/// one to save it (with its user name and password).
+/// one to save it (with its user name and password). A saved Mac with a session open shows
+/// its state and a Disconnect button: sessions stay open, in the background too, until then.
 struct ConnectionsView: View {
     @Environment(ConnectionStore.self) private var store
+    @Environment(SessionManager.self) private var sessions
     @Environment(TailnetNode.self) private var tailnet
     @State private var showingTailscale = false
     @State private var editing: Connection?
@@ -31,18 +33,45 @@ struct ConnectionsView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(store.connections) { c in
+                        let open = sessions.existing(c.id)
                         NavigationLink(value: c) {
-                            VStack(alignment: .leading) {
-                                Text(c.title).font(.headline)
-                                Text((c.port == c.kind.defaultPort ? c.host : "\(c.host):\(c.port)") + (c.kind == .rdp ? " · RDP" : ""))
-                                    .font(.subheadline).foregroundStyle(.secondary)
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(c.title).font(.headline)
+                                    Text((c.port == c.kind.defaultPort ? c.host : "\(c.host):\(c.port)") + (c.kind == .rdp ? " · RDP" : ""))
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                    if let open { SessionBadge(phase: open.phase) }
+                                }
+                                if open != nil {
+                                    Spacer()
+                                    Button("Disconnect", systemImage: "xmark.circle.fill", role: .destructive) {
+                                        sessions.close(c.id)
+                                    }
+                                    .labelStyle(.iconOnly)
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                    // Its own tap, not the row's.
+                                    .buttonStyle(.borderless)
+                                }
                             }
                         }
                         .swipeActions(edge: .leading) {
                             Button("Edit") { editing = c }.tint(.blue)
+                            if open != nil {
+                                Button("Disconnect") { sessions.close(c.id) }.tint(.orange)
+                            }
+                        }
+                        .contextMenu {
+                            if open != nil {
+                                Button("Disconnect", systemImage: "xmark.circle", role: .destructive) { sessions.close(c.id) }
+                            }
+                            Button("Edit", systemImage: "pencil") { editing = c }
                         }
                     }
-                    .onDelete { store.delete(at: $0) }
+                    .onDelete { offsets in
+                        for i in offsets { sessions.close(store.connections[i].id) }
+                        store.delete(at: offsets)
+                    }
                 }
                 Section {
                     ForEach(unsaved) { f in
@@ -113,7 +142,7 @@ struct ConnectionsView: View {
                 }
             }
             .navigationTitle("SeeMyMac")
-            .navigationDestination(for: Connection.self) { SessionView(connection: $0) }
+            .navigationDestination(for: Connection.self) { SessionView(connection: $0, session: sessions.session(for: $0)) }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Tailscale", systemImage: tailnet.running ? "network.badge.shield.half.filled" : "network") { showingTailscale = true }
@@ -131,6 +160,26 @@ struct ConnectionsView: View {
                 if phase == .active, showing { browser.start() } else if phase == .background { browser.stop() }
             }
         }
+    }
+}
+
+/// An open session's state, under its computer in the list.
+struct SessionBadge: View {
+    let phase: RemoteSession.Phase
+
+    var body: some View {
+        let (text, color): (String, Color) = switch phase {
+        case .connecting: ("Connecting…", .orange)
+        case .connected: ("Connected", .green)
+        case .disconnected: ("Disconnected", .gray)
+        }
+        Label {
+            Text(text)
+        } icon: {
+            Circle().fill(color).frame(width: 8, height: 8)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
 }
 

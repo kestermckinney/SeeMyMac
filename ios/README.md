@@ -86,8 +86,8 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
     so the node keeps running while you sign in. Its keys live in Application Support,
     left out of backups; it stays signed in and listed in the tailnet until Sign Out.
     A custom control server (Headscale) can be set while signed out.
-  - It runs while the app is in front: started when the app becomes active, stopped in the
-    background.
+  - It runs while the app is in front: started when the app becomes active, and stopped in
+    the background unless a session is live (it may be carrying it).
   - Connections: the Rust core asks the node (`src/tailnet.rs`, registered with
     `smm_tailnet_set`) whether it knows the host (a tailnet IP, a MagicDNS name or a peer's
     name). If so, TCP goes through it, relayed over a loopback socket, and High
@@ -140,6 +140,19 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
   simulator against `tools/rdp-test-server`: the picture, clicks, typed keys and both
   clipboard directions. Not yet: shared folders, printers, smart cards, RD Gateway,
   RemoteApp, and following the phone's rotation.
+- Sessions stay open. Going back to the list leaves a session connected; its computer shows
+  Connecting…, Connected or Disconnected, and an ✕ button (also Disconnect in the row's
+  long-press menu and leading swipe) closes it. Opening it again shows the running session
+  without reconnecting. Several computers can be open at once. Deleting a computer closes
+  its session. SessionManager owns the sessions; a session's display link drops to 10 Hz,
+  only for its events, while its screen isn't showing.
+- Sessions keep running in the background (the `audio` background mode). iOS suspends an
+  app soon after it leaves the front unless it is playing sound, so while a session is live
+  the audio session stays active and an engine plays silence, mixed with other apps' sound.
+  Once no session is live (each closed, or dropped by its computer, which the app checks
+  every second in the background), that stops, along with the Tailscale node, and iOS may
+  suspend the app. Tested in the simulator against `tools/rdp-test-server`: connected, went
+  back, 30 s in the background, then the same session reopened and was closed from the list.
 - Landscape on a phone: full screen, with only a keyboard button (top right). Going back
   and the pointer and other options are in portrait.
 - Each new picture is drawn at once, and the display link runs at up to 120 Hz.
@@ -151,6 +164,8 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
   off the LAN work. Still to check: VNC, High Performance through the UDP relay (frame rate
   compared with a direct connection), and mobile data
 
+- Check on a real iPhone: sessions kept in the background for longer than a few minutes,
+  and through a phone call
 - Check on real hardware: hardware-keyboard modifiers, trackpad mode, Mirror Display
   off (the Mac going dark and quiet), and RDP against Windows
 - File copy, and two virtual displays, for High Performance

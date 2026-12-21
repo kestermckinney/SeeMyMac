@@ -1,12 +1,15 @@
 import SeeMyMacCore
 import SwiftUI
 
-/// Connects to one Mac and shows its screen.
+/// Shows one Mac's screen, connecting first unless its session is already open. Going
+/// back leaves the session connected; it is closed from the list.
 struct SessionView: View {
     let connection: Connection
+    /// Kept by SessionManager, so it outlives this screen.
+    let session: RemoteSession
     @Environment(ConnectionStore.self) private var store
+    @Environment(SessionManager.self) private var sessions
     @Environment(\.scenePhase) private var scenePhase
-    @State private var session = RemoteSession()
     @State private var keyboardShown = false
     /// Trackpad mode (a pointer moved like a laptop's) rather than touch mode; kept for
     /// every Mac and between launches.
@@ -78,8 +81,9 @@ struct SessionView: View {
                 }
             }
         }
-        .onAppear(perform: connect)
-        .onDisappear { session.disconnect() }
+        .onAppear { keyboardShown = false; sessions.resume(connection) }
+        // Still connected; only let go of any keys held down on the Mac.
+        .onDisappear { session.releaseKeys() }
         // Back from another app, perhaps with something copied there for the Mac.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { session.sendClipboardIfChanged() }
@@ -144,10 +148,7 @@ struct SessionView: View {
 
     private func connect() {
         keyboardShown = false
-        session.shareClipboard = connection.shareClipboard
-        session.connect(host: connection.host, port: connection.port, username: connection.username,
-                        password: Keychain.get(connection.id) ?? "", kind: connection.kind,
-                        mirrorDisplay: connection.mirrorDisplay)
+        sessions.connect(connection)
     }
 }
 
