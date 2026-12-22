@@ -50,6 +50,11 @@ Source: "{#BinaryX64}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: IsX
 Source: "{#BinaryX86}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: not IsArm64 and not IsX64OS; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
+[UninstallDelete]
+; After an x64 upgrade over an x86 install the uninstall log is new (see PrepareToInstall), so it
+; does not record creating the folder; remove it here once it is empty.
+Type: dirifempty; Name: "{app}"
+
 [Icons]
 Name: "{autoprograms}\SeeMyMac"; Filename: "{app}\see_my_mac.exe"; IconFilename: "{app}\see_my_mac.exe"
 
