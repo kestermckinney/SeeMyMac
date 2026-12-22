@@ -174,7 +174,7 @@ fn vnc_frame_after_retry_can_reuse_the_first_version(cx: &mut TestAppContext) {
     tick_until(cx, &view, "first picture", picture_ready);
     draw(cx);
     cx.update(|window, cx| window.simulate_next_frame(cx));
-    let previous = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.clone());
+    let previous = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.full());
 
     let (port, _input) = fake_mac(24, 20, false);
     view.update(cx, |app, cx| {
@@ -182,7 +182,7 @@ fn vnc_frame_after_retry_can_reuse_the_first_version(cx: &mut TestAppContext) {
         app.retry_session("c1", cx);
     });
     tick_until(cx, &view, "new picture after retry", |app| {
-        picture_ready(app) && !std::sync::Arc::ptr_eq(&previous, &app.sessions["c1"].tiles[0].image)
+        picture_ready(app) && !std::sync::Arc::ptr_eq(&previous, &app.sessions["c1"].tiles[0].image.full())
     });
     draw(cx);
     cx.update(|window, cx| window.simulate_next_frame(cx));
@@ -250,7 +250,7 @@ fn desktop_damage_matches_full_crops_after_skipped_updates(cx: &mut TestAppConte
         let session = &app.sessions["c1"];
         let frame = session.handle.as_ref().unwrap().fb.lock().unwrap();
         let tile = session.tiles.iter().find(|tile| tile.monitor == monitor).unwrap();
-        assert_eq!(tile.image.as_bytes(0).unwrap(), frame.crop(frame.monitor_rect(monitor)));
+        assert_eq!(tile.image.full().as_bytes(0).unwrap(), frame.crop(frame.monitor_rect(monitor)));
     }
 
     cx.executor().allow_parking();
@@ -271,7 +271,7 @@ fn desktop_damage_matches_full_crops_after_skipped_updates(cx: &mut TestAppConte
         app.set_monitor(&Some("c1".into()), Mon::All);
         app.tick(window, cx);
         let fb = app.sessions["c1"].handle.as_ref().unwrap().fb.clone();
-        let images = |app: &App| app.sessions["c1"].tiles.iter().map(|tile| tile.image.clone()).collect::<Vec<_>>();
+        let images = |app: &App| app.sessions["c1"].tiles.iter().map(|tile| tile.image.full()).collect::<Vec<_>>();
         let original = images(app);
         edit(&mut fb.lock().unwrap(), 1, 1, 31);
         app.tick(window, cx);
@@ -338,6 +338,113 @@ fn desktop_damage_matches_full_crops_after_skipped_updates(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn desktop_grid_updates_only_one_image_and_releases_it_on_reconnect(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(1024, 512, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    let scale = cx.update(|window, _| window.scale_factor());
+    view.update(cx, |app, _| {
+        app.settings.check_updates = false;
+        app.store.get_mut("c1").unwrap().scaling = if scale == 2.0 {
+            crate::model::Scaling::P50
+        } else {
+            crate::model::Scaling::Actual
+        };
+    });
+    open_and_login(cx, &view, "c1");
+    draw(cx);
+    let source_ready = |app: &App| {
+        let s = &app.sessions["c1"];
+        !s.tiles.is_empty() && s.handle.as_ref().is_some_and(|h| {
+            h.fb.lock().unwrap().bgra.get(2) == Some(&255)
+        })
+    };
+    tick_until(cx, &view, "first full picture", source_ready);
+    // A full first update can replace the connecting picture. Seed the grid on the
+    // first sparse update, then verify subsequent sparse updates retain all other IDs.
+    view.update(cx, |app, _| {
+        let mut f = app.sessions["c1"].handle.as_ref().unwrap().fb.lock().unwrap();
+        f.mark(crate::rfb::Screen { x: 0, y: 0, w: 1, h: 1 });
+    });
+    cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+    assert!(view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.is_grid()));
+    let initial = view.read_with(cx, |app, _| {
+        let mut images = Vec::new();
+        app.sessions["c1"].tiles[0].image.for_each(|image| images.push(image.clone()));
+        images
+    });
+    assert_eq!(initial.len(), 8);
+    let fb = view.read_with(cx, |app, _| app.sessions["c1"].handle.as_ref().unwrap().fb.clone());
+    {
+        let mut frame = fb.lock().unwrap();
+        frame.bgra[4] = 59;
+        frame.mark(crate::rfb::Screen { x: 1, y: 0, w: 1, h: 1 });
+    }
+    cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+    view.read_with(cx, |app, _| {
+        let mut images = Vec::new();
+        let image = &app.sessions["c1"].tiles[0].image;
+        image.for_each(|image| images.push(image.id));
+        assert_eq!(initial.iter().zip(&images).filter(|(old, new)| old.id != **new).count(), 1);
+        assert_eq!(image.full().as_bytes(0).unwrap()[4], 59);
+    });
+    let retired: Vec<_> = initial.iter().map(std::sync::Arc::downgrade).collect();
+    drop(initial);
+
+    let fractional = crate::model::Scaling::P125;
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        app.set_scaling(fractional);
+        app.tick(window, cx);
+    }));
+    view.read_with(cx, |app, _| {
+        let image = &app.sessions["c1"].tiles[0].image;
+        assert!(!image.is_grid());
+        assert_eq!(image.full().as_bytes(0).unwrap()[4], 59);
+    });
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        app.set_scaling(if scale == 2.0 { crate::model::Scaling::P50 } else { crate::model::Scaling::Actual });
+        app.tick(window, cx);
+    }));
+    assert!(view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.is_grid()));
+    draw(cx);
+    assert!(retired.iter().all(|image| image.upgrade().is_none()));
+
+    // Reconnect through the actual session path and let the atlas reap retired entries.
+    for _ in 0..12 {
+        let (port, _input) = fake_mac(1024, 512, false);
+        let (previous, retired) = view.read_with(cx, |app, _| {
+            let image = &app.sessions["c1"].tiles[0].image;
+            let previous = image.full().id;
+            let mut retired = Vec::new();
+            image.for_each(|part| retired.push((part.id, std::sync::Arc::downgrade(part))));
+            (previous, retired)
+        });
+        view.update(cx, |app, cx| {
+            app.store.get_mut("c1").unwrap().port = port.to_string();
+            app.retry_session("c1", cx);
+        });
+        tick_until(cx, &view, "new picture", |app| {
+            if !source_ready(app) { return false; }
+            let image = app.sessions["c1"].tiles[0].image.full();
+            image.id != previous && image.as_bytes(0).unwrap()[4] == 0
+        });
+        cx.update(|window, cx| view.update(cx, |app, cx| {
+            {
+                let mut f = app.sessions["c1"].handle.as_ref().unwrap().fb.lock().unwrap();
+                f.mark(crate::rfb::Screen { x: 0, y: 0, w: 1, h: 1 });
+            }
+            app.tick(window, cx);
+        }));
+        assert!(view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.is_grid()));
+        draw(cx);
+        assert!(retired.iter().all(|(_, image)| image.upgrade().is_none()));
+        cx.update(|window, _| {
+            assert!(retired.iter().all(|&(id, _)| !window.has_image_frame_atlas_entry(id, 0)));
+        });
+    }
+}
+
+#[gpui::test]
 fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (port, _input) = fake_mac(24, 20, false);
@@ -346,8 +453,7 @@ fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
     open_and_login(cx, &view, "c1");
     tick_until(cx, &view, "static red picture", |app| {
         app.sessions["c1"].tiles.first()
-            .and_then(|tile| tile.image.as_bytes(0))
-            .is_some_and(|bytes| bytes.get(2) == Some(&255))
+            .is_some_and(|tile| tile.image.full().as_bytes(0).is_some_and(|bytes| bytes.get(2) == Some(&255)))
     });
     view.update(cx, |app, cx| {
         app.st.pinned = true;
@@ -355,7 +461,7 @@ fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
     });
     draw(cx);
     cx.update(|window, cx| window.simulate_next_frame(cx));
-    let original = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.clone());
+    let original = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.full());
 
     for visible in [true, false] {
         let button = cx.debug_bounds("btn-session-stats").expect("stats button painted");
@@ -364,7 +470,7 @@ fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
         draw(cx);
         view.read_with(cx, |app, _| {
             assert_eq!(app.show_session_stats, visible);
-            assert!(std::sync::Arc::ptr_eq(&original, &app.sessions["c1"].tiles[0].image));
+            assert!(std::sync::Arc::ptr_eq(&original, &app.sessions["c1"].tiles[0].image.full()));
         });
         assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
     }
@@ -1155,7 +1261,7 @@ fn apple_hp_two_virtual_displays_are_live_monitors(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-alt-v");
     // After unlocking, switching creates two live monitors.
     tick_until(cx, &view, "two monitors", |a| a.sessions["hp2"].monitors == 2);
-    let green = |a: &App| a.sessions["hp2"].tiles.first().and_then(|t| t.image.as_bytes(0).map(|b| b[1] == 255)).unwrap_or(false);
+    let green = |a: &App| a.sessions["hp2"].tiles.first().and_then(|t| t.image.full().as_bytes(0).map(|b| b[1] == 255)).unwrap_or(false);
     cx.simulate_keystrokes("ctrl-alt-pagedown");
     tick_until(cx, &view, "monitor 2 (the second stream)", |a| a.sessions["hp2"].tiles.len() == 1 && a.sessions["hp2"].tiles[0].monitor == 1 && green(a));
     draw(cx);
@@ -1661,7 +1767,7 @@ fn live_apple_hp_typing_reaches_the_mac(cx: &mut TestAppContext) {
                 // What is drawn: every tile (the UI takes HP frames out of the framebuffer).
                 for (i, t) in a.sessions[id].tiles.iter().enumerate() {
                     let mut ppm = format!("P6\n{} {}\n255\n", t.size.0, t.size.1).into_bytes();
-                    for px in t.image.as_bytes(0).unwrap_or_default().chunks_exact(4) {
+                    for px in t.image.full().as_bytes(0).unwrap_or_default().chunks_exact(4) {
                         ppm.extend_from_slice(&[px[2], px[1], px[0]]);
                     }
                     std::fs::write(format!("{shots}/live_{arg}_{i}.ppm"), ppm).unwrap();
@@ -1724,7 +1830,8 @@ fn live_apple_hp_typing_reaches_the_mac(cx: &mut TestAppContext) {
                 let (clock, blue, total) = view.read_with(cx, |a, _| {
                     // The drawn picture (the UI takes HP frames out of the framebuffer).
                     let t = &a.sessions[id].tiles[0];
-                    let bgra = t.image.as_bytes(0).unwrap_or_default();
+                    let image = t.image.full();
+                    let bgra = image.as_bytes(0).unwrap_or_default();
                     let (w, h) = (t.size.0 as usize, t.size.1 as usize);
                     let (mut clock, mut blue, mut total) = (0, 0, 0);
                     for y in h * 6 / 100..h * 22 / 100 {

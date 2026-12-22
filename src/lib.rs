@@ -25,6 +25,8 @@ pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod app;
 #[cfg(feature = "desktop")]
+mod desktop_tiles;
+#[cfg(feature = "desktop")]
 pub mod inhibit;
 #[cfg(feature = "desktop")]
 pub mod menus;

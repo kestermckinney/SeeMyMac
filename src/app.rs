@@ -1,6 +1,7 @@
 //! Application controller: owns the connection store, window state and live sessions.
 //! Rendering lives in `view.rs`.
 
+use crate::desktop_tiles::{self, make_image, MonitorImage, StagedImage};
 use crate::geometry;
 use crate::hp;
 use crate::model::{self, Connection, Proto, Scaling, Store};
@@ -13,7 +14,7 @@ use crate::vault;
 use gpui::*;
 use smallvec::SmallVec;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,7 +71,7 @@ enum UpdateMsg {
 
 #[derive(Clone)]
 pub struct Tile {
-    pub image: Arc<RenderImage>,
+    pub(crate) image: MonitorImage,
     pub size: (u32, u32),
     /// Which remote monitor this is (0-based).
     pub monitor: usize,
@@ -99,6 +100,7 @@ pub struct Session {
     pub tiles: Vec<Tile>,
     seen_version: u64,
     seen_mon: Option<Mon>,
+    tile_eligible: bool,
     last_build: Instant,
     ever_connected: bool,
     /// Apple HP: the connection wants a virtual display, but the session starts on
@@ -335,15 +337,9 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Build a gpui image from tightly packed BGRA pixels.
-fn make_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
-    let buf = image::RgbaImage::from_raw(w, h, bgra)?;
-    Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])))
-}
-
 enum MonitorPixels {
     Reuse(Tile),
-    Copy { monitor: usize, size: (u32, u32), pixels: Vec<u8> },
+    Copy { monitor: usize, size: (u32, u32), image: StagedImage },
 }
 
 /// Take an owned snapshot of the affected monitors. GPUI takes ownership of the copied
@@ -353,6 +349,7 @@ fn stage_monitors(
     rects: &[(usize, rfb::Screen)],
     previous: &[Tile],
     damage: Option<&[rfb::Screen]>,
+    tiled: bool,
 ) -> Option<(SmallVec<[MonitorPixels; 2]>, usize)> {
     if frame.bgra.len() != frame.width as usize * frame.height as usize * 4 {
         return None;
@@ -360,17 +357,16 @@ fn stage_monitors(
     let mut bytes = 0;
     let mut staged = SmallVec::new();
     for (index, &(monitor, r)) in rects.iter().enumerate() {
-        if let Some(tile) = previous.get(index).filter(|tile| tile.monitor == monitor && tile.size == (r.w, r.h)) {
-            if damage.is_some_and(|damage| !damage.iter().any(|d|
-                r.x < d.x + d.w && d.x < r.x + r.w && r.y < d.y + d.h && d.y < r.y + r.h
-            )) {
+        let previous = previous.get(index).filter(|tile| tile.monitor == monitor && tile.size == (r.w, r.h));
+        if let Some(tile) = previous {
+            if (tiled || !tile.image.is_grid()) && damage.is_some_and(|damage| !desktop_tiles::affected(r, damage)) {
                 staged.push(MonitorPixels::Reuse(tile.clone()));
                 continue;
             }
         }
-        let pixels = frame.crop(r);
-        bytes += pixels.len();
-        staged.push(MonitorPixels::Copy { monitor, size: (r.w, r.h), pixels });
+        let (image, copied) = desktop_tiles::stage(frame, r, previous.map(|tile| &tile.image), damage, tiled);
+        bytes += copied;
+        staged.push(MonitorPixels::Copy { monitor, size: (r.w, r.h), image });
     }
     Some((staged, bytes))
 }
@@ -379,8 +375,8 @@ impl MonitorPixels {
     fn into_tile(self) -> Option<Tile> {
         match self {
             Self::Reuse(tile) => Some(tile),
-            Self::Copy { monitor, size, pixels } => {
-                let image = make_image(size.0, size.1, pixels)?;
+            Self::Copy { monitor, size, image } => {
+                let image = image.build()?;
                 Some(Tile { image, size, monitor, resolution: size })
             }
         }
@@ -525,6 +521,7 @@ impl App {
                 tiles: vec![],
                 seen_version: 0,
                 seen_mon: None,
+                tile_eligible: false,
                 last_build: Instant::now(),
                 ever_connected: false,
                 virtual_pending: None,
@@ -614,6 +611,7 @@ impl App {
         s.seen_version = 0;
         s.seen_stream2 = 0;
         s.seen_mon = None;
+        s.tile_eligible = false;
         if !conn.proto.is_implemented() {
             s.status = Status::Failed(format!("{} connections are not supported in this build.", conn.proto.label()));
             return;
@@ -688,7 +686,7 @@ impl App {
     fn release_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut s) = self.sessions.remove(id) {
             for t in s.tiles.drain(..).chain(s.streams.iter_mut().filter_map(Option::take)) {
-                cx.drop_image(t.image, Some(window));
+                t.image.for_each(|image| cx.drop_image(image.clone(), Some(window)));
             }
             // Dropping the handle shuts the socket.
         }
@@ -962,6 +960,18 @@ impl App {
                 changed = true;
             }
             let eff_mon = if span { Mon::All } else if active { mon } else { Mon::One };
+            let area = self.area.get();
+            let tiled_at = |(w, h): (u32, u32)| {
+                if !active || span || self.st.view == View::Switcher {
+                    return false;
+                }
+                let mut picture = geometry::image_rect_pan(area.size.width.into(), area.size.height.into(),
+                    w as f32, h as f32, s.scaling, s.pan);
+                picture.x += f32::from(area.origin.x);
+                picture.y += f32::from(area.origin.y);
+                desktop_tiles::device_aligned(picture, window.scale_factor(), (w, h))
+            };
+            let eligible = if let [tile] = s.tiles.as_slice() { tiled_at(tile.size) } else { false };
             let mut retired = vec![];
             if !displays.is_empty() || h.fb2.is_some() || version > 0 && h.fb.lock().unwrap().whole_frames {
                 // The handle is lent out so the refresh can update the session too.
@@ -970,10 +980,11 @@ impl App {
                     s.remote_mods = [false; 4];
                     s.handle = Some(h);
                 }
-            } else if due && (version != s.seen_version || s.seen_mon != Some(eff_mon) || s.tiles.is_empty()) {
+            } else if due && (version != s.seen_version || s.seen_mon != Some(eff_mon)
+                || s.tiles.is_empty() || eligible != s.tile_eligible) {
                 let t0 = Instant::now();
                 let trace = crate::session_timing::enabled();
-                let (staged, size, origins, copied_version, arrived, bytes) = {
+                let (staged, size, origins, copied_version, arrived, bytes, tiled) = {
                     let mut f = h.fb.lock().unwrap();
                     let acquired = trace.then(Instant::now);
                     let n = f.screens.len();
@@ -990,7 +1001,8 @@ impl App {
                     } else {
                         None
                     };
-                    let Some((staged, bytes)) = stage_monitors(&f, &rects, &s.tiles, damage) else {
+                    let tiled = if let [(_, r)] = rects.as_slice() { tiled_at((r.w, r.h)) } else { false };
+                    let Some((staged, bytes)) = stage_monitors(&f, &rects, &s.tiles, damage, tiled) else {
                         // Retry from the authoritative pixels. Keep the old images and pending damage.
                         s.seen_mon = None;
                         continue;
@@ -1000,7 +1012,7 @@ impl App {
                     if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
                         timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
                     }
-                    (staged, size, origins, f.version, f.published, bytes)
+                    (staged, size, origins, f.version, f.published, bytes, tiled)
                 };
                 let Some(tiles) = staged.into_iter().map(MonitorPixels::into_tile).collect::<Option<Vec<_>>>() else {
                     // The consumed snapshot could not be displayed. Rebuild from current pixels.
@@ -1015,11 +1027,16 @@ impl App {
                 s.size = size;
                 s.offset = origins.first().map_or((0, 0), |&(_, x, y)| (x, y));
                 s.origins = origins;
-                let old_tiles = std::mem::replace(&mut s.tiles, tiles);
-                for (index, old) in old_tiles.into_iter().enumerate() {
-                    if !s.tiles.get(index).is_some_and(|tile| Arc::ptr_eq(&tile.image, &old.image)) {
-                        retired.push(old.image);
-                    }
+                let mut live = HashSet::new();
+                for tile in &tiles {
+                    tile.image.for_each(|image| { live.insert(image.id); });
+                }
+                for old in std::mem::replace(&mut s.tiles, tiles) {
+                    old.image.for_each(|image| {
+                        if !live.contains(&image.id) {
+                            retired.push(image.clone());
+                        }
+                    });
                 }
                 if let (Some(a), Some(i)) = (arrived, self.last_input) {
                     if i.elapsed() < Duration::from_secs(1) {
@@ -1028,6 +1045,7 @@ impl App {
                 }
                 s.seen_version = copied_version;
                 s.seen_mon = Some(eff_mon);
+                s.tile_eligible = tiled;
                 s.last_build = Instant::now();
                 changed |= bytes > 0;
             }
@@ -2342,7 +2360,7 @@ impl App {
         }
         let s = self.active_session()?;
         let t = s.tiles.iter().find(|t| t.monitor == m)?;
-        Some((t.image.clone(), t.size, s.scaling, s.span_pans.get(m).copied().unwrap_or_default()))
+        Some((t.image.full(), t.size, s.scaling, s.span_pans.get(m).copied().unwrap_or_default()))
     }
 
     /// Closing any window of "Span all local monitors" (the main one or one on another
@@ -2589,12 +2607,12 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
                     timing.handoff(version, arrived);
                 }
             }
-            let tile = Tile { image, size, monitor: stream, resolution };
+            let tile = Tile { image: MonitorImage::Full(image), size, monitor: stream, resolution };
             if stream == 0 {
                 s.size = tile.size;
             }
             if let Some(old) = s.streams[stream].replace(tile) {
-                retired.push(old.image);
+                old.image.for_each(|image| retired.push(image.clone()));
             }
             fresh = true;
             if let (Some(a), Some(i)) = (arrived, last_input) {
@@ -2786,7 +2804,7 @@ mod framebuffer_snapshot_tests {
             let (pixels, old_version) = {
                 let mut frame = shared.lock().unwrap();
                 let rect = frame.monitor_rect(0);
-                let (pixels, bytes) = stage_monitors(&frame, &[(0, rect)], &[], None).unwrap();
+                let (pixels, bytes) = stage_monitors(&frame, &[(0, rect)], &[], None, false).unwrap();
                 assert_eq!(bytes, 8 * 4 * 4);
                 frame.clear_dirty();
                 (pixels, frame.version)
@@ -2797,14 +2815,14 @@ mod framebuffer_snapshot_tests {
         });
         let image = pixels.into_iter().next().unwrap().into_tile().unwrap();
         assert_eq!(image.size, (8, 4));
-        assert_eq!(image.image.as_bytes(0).unwrap(), &[42; 128]);
+        assert_eq!(image.image.full().as_bytes(0).unwrap(), &[42; 128]);
         let frame = shared.lock().unwrap();
         assert_eq!(frame.version, old_version + 1);
         assert_eq!(frame.dirty_since(old_version), Some([frame.monitor_rect(0)].as_slice()));
-        let (pixels, _) = stage_monitors(&frame, &[(0, frame.monitor_rect(0))], &[image], None).unwrap();
+        let (pixels, _) = stage_monitors(&frame, &[(0, frame.monitor_rect(0))], &[image], None, false).unwrap();
         let image = pixels.into_iter().next().unwrap().into_tile().unwrap();
         assert_eq!(image.size, (4, 8));
-        assert_eq!(image.image.as_bytes(0).unwrap(), &[77; 128]);
+        assert_eq!(image.image.full().as_bytes(0).unwrap(), &[77; 128]);
     }
 }
 

@@ -112,6 +112,17 @@ pub(crate) fn label_text(t: &str) -> Div {
     div().text_color(rgb(MUTED)).text_size(px(12.0)).child(t.to_string())
 }
 
+fn monitor_picture(tile: &crate::app::Tile, rect: geometry::Rect) -> AnyElement {
+    if !tile.image.is_grid() {
+        return img(tile.image.full()).absolute().left(px(rect.x)).top(px(rect.y))
+            .w(px(rect.w)).h(px(rect.h)).object_fit(ObjectFit::Fill).into_any_element();
+    }
+    let image = tile.image.clone();
+    div().absolute().left(px(rect.x)).top(px(rect.y)).w(px(rect.w)).h(px(rect.h))
+        .child(canvas(|_, _, _| (), move |bounds, _, window, _| image.paint(bounds, window)).size_full())
+        .into_any_element()
+}
+
 impl App {
     pub(crate) fn text_field(&self, id: &'static str, field: Field, value: &str, placeholder: &str, masked: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let focused = self.field == field;
@@ -749,7 +760,7 @@ impl App {
                     // "Span all local monitors": this window shows the monitor on its own display.
                     let t = s.tiles.iter().find(|t| t.monitor == self.span_main).unwrap_or(&s.tiles[0]);
                     let r = geometry::image_rect_pan(aw, ah, t.size.0 as f32, t.size.1 as f32, s.scaling, s.span_pans.get(t.monitor).copied().unwrap_or_default());
-                    div().size_full().relative().overflow_hidden().bg(rgb(0x000000)).child(img(t.image.clone()).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).object_fit(ObjectFit::Fill)).children(pan_bars(aw, ah, r)).into_any_element()
+                    div().size_full().relative().overflow_hidden().bg(rgb(0x000000)).child(monitor_picture(t, r)).children(pan_bars(aw, ah, r)).into_any_element()
                 } else if mon == Mon::All && s.tiles.len() > 1 {
                     // Monitors side by side at 16:9 on a dark letterbox, each labelled (§5).
                     let n = s.tiles.len() as f32;
@@ -765,7 +776,7 @@ impl App {
                                 .min_w_0()
                                 .relative()
                                 .cursor_pointer()
-                                .child(div().w_full().h(px(tile_w * 9.0 / 16.0)).bg(rgb(0x000000)).child(img(t.image.clone()).size_full().object_fit(ObjectFit::Contain)))
+                                .child(div().w_full().h(px(tile_w * 9.0 / 16.0)).bg(rgb(0x000000)).child(img(t.image.full()).size_full().object_fit(ObjectFit::Contain)))
                                 .child(
                                     div()
                                         .absolute()
@@ -793,7 +804,7 @@ impl App {
                         .relative()
                         .overflow_hidden()
                         .bg(rgb(0x000000))
-                        .child(img(t.image.clone()).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).object_fit(ObjectFit::Fill))
+                        .child(monitor_picture(t, r))
                         .children(pan_bars(aw, ah, r))
                         .into_any_element()
                 }
@@ -990,7 +1001,7 @@ impl App {
                         cx.notify();
                     }))
                     .child(div().w_full().h(px(137.0)).bg(rgb(0x000000)).flex().items_center().justify_center().child(match s.tiles.first() {
-                        Some(t) => img(t.image.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                        Some(t) => img(t.image.full()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
                         None => div().text_color(rgb(MUTED)).child(s.status.label()).into_any_element(),
                     }))
                     .child(
