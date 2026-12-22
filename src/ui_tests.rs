@@ -1085,6 +1085,16 @@ fn boxes_show_every_connection_and_keep_a_screenshot(cx: &mut TestAppContext) {
     cx.update(|window, cx| view.update(cx, |a, cx| a.toggle_boxes(window, cx)));
     assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Idle);
 
+    // The pencil edits the connection instead of connecting.
+    let pencil = cx.debug_bounds("card-edit-1").expect("pencil painted").center();
+    cx.simulate_click(pencil, gpui::Modifiers::none());
+    view.read_with(cx, |a, _| {
+        assert_eq!((a.st.view, a.form.as_ref().map(|f| f.draft.id.as_str())), (View::Dialog, Some("c2")));
+        assert!(a.sessions.is_empty(), "the pencil must not connect");
+    });
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
     let card = cx.debug_bounds("card-0").expect("box painted").center();
     cx.simulate_click(card, gpui::Modifiers::none());
     assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Password, "clicking a box connects");
@@ -1097,6 +1107,12 @@ fn boxes_show_every_connection_and_keep_a_screenshot(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Switcher);
     assert!(cx.debug_bounds("card-dot-0").is_some(), "the connected box has a dot");
     assert!(cx.debug_bounds("card-1").is_some() && cx.debug_bounds("card-dot-1").is_none(), "the other is listed without one");
+    let pencil = cx.debug_bounds("card-edit-1").unwrap().center();
+    cx.simulate_click(pencil, gpui::Modifiers::none());
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Dialog);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Switcher, "closing the dialog returns to the boxes");
+    draw(cx);
     let card = cx.debug_bounds("card-0").unwrap().center();
     cx.simulate_click(card, gpui::Modifiers::none());
     view.read_with(cx, |a, _| assert_eq!((a.st.view, a.sessions.len()), (View::Idle, 1), "an open box switches to its session"));

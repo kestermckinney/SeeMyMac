@@ -224,7 +224,7 @@ pub struct App {
     pub shortcut_note: Option<String>,
     /// Id of the open drop-down or toolbar picker, if any.
     pub pick: Option<&'static str>,
-    /// Where closing the connection dialog returns to (the manager, if it opened it).
+    /// Where closing the connection dialog returns to (the manager or the boxes, if they opened it).
     pub dialog_return: View,
     hp_check: Option<Arc<Mutex<Option<String>>>>,
     pub update: UpdateStatus,
@@ -1212,7 +1212,7 @@ impl App {
     pub fn edit_connection_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.store.get(id).cloned() else { return };
         let has_saved_password = vault::get(id).ok().flatten().is_some();
-        self.dialog_return = if self.st.view == View::Manage { View::Manage } else { View::Idle };
+        self.dialog_return = if matches!(self.st.view, View::Manage | View::Switcher) { self.st.view } else { View::Idle };
         self.form = Some(Form { draft: c, password: String::new(), has_saved_password, is_new: false, tab: DialogTab::General, error: None, revealed: false });
         self.pick = None;
         self.st.set_view(View::Dialog);
@@ -1362,7 +1362,10 @@ impl App {
     fn leave_dialog(&mut self) {
         self.discover = None;
         self.form = None;
-        let back = std::mem::replace(&mut self.dialog_return, View::Idle);
+        let mut back = std::mem::replace(&mut self.dialog_return, View::Idle);
+        if back == View::Switcher && self.st.no_sessions() {
+            back = View::Idle; // the last session's connection was deleted: the boxes fill the window
+        }
         self.st.set_view(back);
         self.field_cursor = None;
         self.field_anchor = None;

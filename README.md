@@ -97,7 +97,8 @@ And implement the actual Wayland protocol communication in the tool's logic.
 
 ## Boxes view
 
-SeeMyMac starts with a box for every saved connection; click one to connect. The boxes button on the
+SeeMyMac starts with a box for every saved connection; click one to connect, or its
+pencil to edit the connection. The boxes button on the
 toolbar shows the same view over an open session. A green dot marks the computers that are connected.
 
 A small screenshot is saved about two seconds after each connection is made and shown in that

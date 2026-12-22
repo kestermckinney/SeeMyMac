@@ -949,7 +949,7 @@ impl App {
         let mut cards = div().w_full().flex().flex_wrap().justify_center().gap(px(16.0)).p(px(24.0));
         for (i, c) in self.store.connections.iter().enumerate() {
             let s = self.sessions.get(&c.id);
-            let sid = c.id.clone();
+            let (sid, eid) = (c.id.clone(), c.id.clone());
             let current = self.st.active.as_deref() == Some(c.id.as_str());
             let picture = s.and_then(|s| s.tiles.first()).map(|t| &t.image).or_else(|| self.shots.get(&c.id));
             // The shortcut for an open session; anything but "Connected" is spelled out.
@@ -983,7 +983,27 @@ impl App {
                             .gap(px(8.0))
                             .when_some(s, |d, s| d.child(div().debug_selector(move || format!("card-dot-{i}")).child(dot(status_color(&s.status)))))
                             .child(div().flex_1().min_w_0().truncate().child(c.display_name().to_string()))
-                            .child(div().flex_none().text_size(px(11.0)).text_color(rgb(MUTED)).child(note)),
+                            .child(div().flex_none().text_size(px(11.0)).text_color(rgb(MUTED)).child(note))
+                            .child(
+                                div()
+                                    .id(("card-edit", i))
+                                    .debug_selector(move || format!("card-edit-{i}"))
+                                    .flex_none()
+                                    .size(px(24.0))
+                                    .my(px(-2.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|s| s.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        // Not a click on the box, which would connect.
+                                        cx.stop_propagation();
+                                        this.edit_connection_dialog(&eid, window, cx);
+                                    }))
+                                    .child("✎"),
+                            ),
                     ),
             );
         }
