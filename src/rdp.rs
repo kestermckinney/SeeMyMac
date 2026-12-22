@@ -995,6 +995,14 @@ impl Damage {
     }
 }
 
+/// Preserve composed RGB and guarantee opaque pixels for the desktop and mobile renderers.
+fn copy_opaque_row(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (output, input) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        output.copy_from_slice(&[input[0], input[1], input[2], 255]);
+    }
+}
+
 /// Copy the changed parts of the decoded desktop into the shared framebuffer and wake the UI.
 fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Damage, last: &mut Instant, force: bool) {
     if dirty.0.is_empty() || (!force && last.elapsed() < PUBLISH_EVERY) {
@@ -1015,10 +1023,7 @@ fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Damag
         for y in t..=b {
             let a = ((y * w + l) * 4) as usize;
             let z = ((y * w + r + 1) * 4) as usize;
-            f.bgra[a..z].copy_from_slice(&data[a..z]);
-            for px in f.bgra[a..z].chunks_exact_mut(4) {
-                px[3] = 255;
-            }
+            copy_opaque_row(&mut f.bgra[a..z], &data[a..z]);
         }
         bytes += ((r - l + 1) * (b - t + 1) * 4) as usize;
         Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 }
@@ -1798,6 +1803,20 @@ mod tests {
         publish(&image, &fb, &mut dirty, &mut last, true);
         assert!(dirty.0.is_empty());
         assert_eq!(fb.lock().unwrap().bgra, [0, 0, 0, 255].repeat(4));
+    }
+
+    #[test]
+    fn opaque_copy_preserves_rgb_with_arbitrary_source_alpha() {
+        let mut source = Vec::new();
+        for alpha in 0..=255u8 {
+            source.extend([17, alpha.wrapping_mul(37), 213, alpha]);
+        }
+        let mut output = vec![0; source.len()];
+        super::copy_opaque_row(&mut output, &source);
+        for (before, after) in source.chunks_exact(4).zip(output.chunks_exact(4)) {
+            assert_eq!(&after[..3], &before[..3]);
+            assert_eq!(after[3], 255);
+        }
     }
 
     #[test]
