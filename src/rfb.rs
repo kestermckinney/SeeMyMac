@@ -23,6 +23,9 @@ const ENC_DESKTOP_SIZE: i32 = -223;
 const ENC_EXT_DESKTOP_SIZE: i32 = -308;
 /// Refuse absurd framebuffers from a misbehaving server (~64k x 64k pixels).
 const MAX_PIXELS: u64 = 1 << 28;
+/// Keep enough of each scratch buffer for common 4K updates. Larger rectangles
+/// still work within their protocol limits, but their buffers are released.
+const MAX_RETAINED_SCRATCH: usize = 32 << 20;
 
 /// Marks a disconnect reason meaning the server turned the user name or password down (or needs
 /// one). Every transport (VNC, Apple High Performance, RDP) uses it so the app offers the sign-in
@@ -817,6 +820,7 @@ fn read_loop(
 ) -> Result<()> {
     let trace = crate::session_timing::enabled();
     let mut zrle = Zrle::new();
+    let mut wire = Vec::new();
     let mut meter = StatsMeter::new();
     loop {
         match rd_u8(stream)? {
@@ -824,7 +828,7 @@ fn read_loop(
                 rd_u8(stream)?;
                 let rects = rd_u16(stream)?;
                 for _ in 0..rects {
-                    read_rect(stream, fb, &mut zrle, trace)?;
+                    read_rect(stream, fb, &mut wire, &mut zrle, trace)?;
                 }
                 meter.busy(zrle.take_time());
                 meter.picture();
@@ -908,7 +912,28 @@ fn read_loop(
     }
 }
 
-fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle, trace: bool) -> Result<()> {
+fn grow_scratch(buffer: &mut Vec<u8>, size: usize) {
+    if size > buffer.len() {
+        if size > buffer.capacity() {
+            // Avoid doubling past the retention limit for frames within that limit.
+            let capacity = if size <= MAX_RETAINED_SCRATCH {
+                size.max(buffer.capacity().saturating_mul(2).min(MAX_RETAINED_SCRATCH))
+            } else {
+                size
+            };
+            buffer.reserve_exact(capacity - buffer.len());
+        }
+        buffer.resize(size, 0);
+    }
+}
+
+fn release_large_scratch(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > MAX_RETAINED_SCRATCH {
+        *buffer = Vec::new();
+    }
+}
+
+fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8>, zrle: &mut Zrle, trace: bool) -> Result<()> {
     let x = rd_u16(r)? as u32;
     let y = rd_u16(r)? as u32;
     let w = rd_u16(r)? as u32;
@@ -919,17 +944,23 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle, 
             if (w as u64) * (h as u64) > MAX_PIXELS {
                 bail!("raw rectangle too large");
             }
-            let data = read_exact_n(r, (w * h * 4) as usize)?;
-            write_rect(fb, trace, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &data))?;
+            let bytes = w as usize * h as usize * 4;
+            grow_scratch(wire, bytes);
+            r.read_exact(&mut wire[..bytes])?;
+            write_rect(fb, trace, bytes, |f| f.put_raw(x, y, w, h, &wire[..bytes]))?;
+            release_large_scratch(wire);
         }
         ENC_ZRLE => {
             let n = rd_u32(r)? as usize;
             if n > 1 << 26 {
                 bail!("ZRLE rectangle too large");
             }
-            let compressed = read_exact_n(r, n)?;
-            let pixels = zrle.decode(&compressed, w, h)?;
-            write_rect(fb, trace, w as usize * h as usize * 4, |f| f.put_raw(x, y, w, h, &pixels))?;
+            grow_scratch(wire, n);
+            r.read_exact(&mut wire[..n])?;
+            let pixels = zrle.decode_pixels(&wire[..n], w, h)?;
+            write_rect(fb, trace, pixels.len(), |f| f.put_raw(x, y, w, h, pixels))?;
+            release_large_scratch(&mut zrle.pixels);
+            release_large_scratch(wire);
         }
         ENC_COPYRECT => {
             let sx = rd_u16(r)? as u32;
@@ -997,21 +1028,36 @@ fn write_rect(fb: &Mutex<Framebuffer>, trace: bool, bytes: usize, write: impl Fn
 /// ZRLE decoder (RFC 6143 §7.7.6). The zlib stream persists for the whole connection.
 pub struct Zrle {
     inflate: flate2::Decompress,
+    data: Vec<u8>,
+    pixels: Vec<u8>,
     /// Time spent decoding since [`Zrle::take_time`] was last called.
     time: Duration,
 }
 
 impl Zrle {
     pub fn new() -> Self {
-        Self { inflate: flate2::Decompress::new(true), time: Duration::ZERO }
+        Self { inflate: flate2::Decompress::new(true), data: Vec::new(), pixels: Vec::new(), time: Duration::ZERO }
     }
 
     /// Decode one rectangle to tightly packed BGRA (alpha 255).
     pub fn decode(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+        let size = self.decode_timed(compressed, w, h)?;
+        let mut pixels = std::mem::take(&mut self.pixels);
+        pixels.truncate(size);
+        Ok(pixels)
+    }
+
+    fn decode_pixels(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<&[u8]> {
+        let size = self.decode_timed(compressed, w, h)?;
+        Ok(&self.pixels[..size])
+    }
+
+    fn decode_timed(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<usize> {
         let t = Instant::now();
-        let r = self.decode_inner(compressed, w, h);
+        let result = self.decode_inner(compressed, w, h);
         self.time += t.elapsed();
-        r
+        release_large_scratch(&mut self.data);
+        result
     }
 
     /// Decoding time since the last call.
@@ -1019,43 +1065,51 @@ impl Zrle {
         std::mem::take(&mut self.time)
     }
 
-    fn decode_inner(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+    fn decode_inner(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<usize> {
         if (w as u64) * (h as u64) > MAX_PIXELS {
             bail!("ZRLE rectangle too large");
         }
-        let mut data = Vec::with_capacity(compressed.len() * 4 + 64);
+        let size = w as usize * h as usize * 4;
+        let limit = ((size + 1024) * 2).min(isize::MAX as usize - 1);
         let start_in = self.inflate.total_in();
-        loop {
-            let consumed = (self.inflate.total_in() - start_in) as usize;
-            if consumed >= compressed.len() {
-                break;
+        let start_out = self.inflate.total_out();
+        let mut written = 0;
+        let mut consumed = 0;
+        while consumed < compressed.len() || written == self.data.len() && written != 0 {
+            if written == self.data.len() {
+                let next = (written + (1 << 16)).max(written.saturating_mul(2)).min(limit + 1);
+                grow_scratch(&mut self.data, next);
             }
-            data.reserve(1 << 16);
-            let before_out = self.inflate.total_out();
-            self.inflate
-                .decompress_vec(&compressed[consumed..], &mut data, flate2::FlushDecompress::Sync)
+            let end = self.data.len().min(limit + 1);
+            let status = self.inflate
+                .decompress(&compressed[consumed..], &mut self.data[written..end], flate2::FlushDecompress::Sync)
                 .map_err(|e| anyhow!("ZRLE data is corrupt: {e}"))?;
-            if self.inflate.total_out() == before_out && (self.inflate.total_in() - start_in) as usize == consumed {
-                break; // no progress
-            }
-            if data.len() > (w as usize * h as usize * 4 + 1024) * 2 {
+            let next_in = (self.inflate.total_in() - start_in) as usize;
+            let next_out = (self.inflate.total_out() - start_out) as usize;
+            if next_out > limit {
                 bail!("ZRLE data larger than the rectangle");
             }
+            if status == flate2::Status::StreamEnd || (next_in == consumed && next_out == written) {
+                written = next_out;
+                break;
+            }
+            consumed = next_in;
+            written = next_out;
         }
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        let mut c = Cursor { d: &data, i: 0 };
+        grow_scratch(&mut self.pixels, size);
+        let mut c = Cursor { d: &self.data[..written], i: 0 };
         let mut ty = 0;
         while ty < h {
             let th = (h - ty).min(64);
             let mut tx = 0;
             while tx < w {
                 let tw = (w - tx).min(64);
-                decode_tile(&mut c, &mut out, w, tx, ty, tw, th)?;
+                decode_tile(&mut c, &mut self.pixels[..size], w, tx, ty, tw, th)?;
                 tx += 64;
             }
             ty += 64;
         }
-        Ok(out)
+        Ok(size)
     }
 }
 
@@ -1785,6 +1839,57 @@ mod tests {
         assert_eq!(&px[0..3], &[9, 9, 9]);
         assert_eq!(&px[2 * 4..2 * 4 + 3], &[9, 9, 9]);
         assert_eq!(&px[3 * 4..3 * 4 + 3], &[8, 8, 8]);
+    }
+
+    #[test]
+    fn rectangle_scratch_survives_raw_zrle_and_resize() {
+        let fb = Arc::new(Mutex::new(Framebuffer::default()));
+        fb.lock().unwrap().resize(8, 4);
+        let mut wire = Vec::new();
+        let mut decoder = Zrle::new();
+        let mut encoder = flate2::Compress::new(flate2::Compression::default(), true);
+        let mut first = rect_header(0, 0, 8, 4, ENC_RAW);
+        first.extend([31, 47, 63, 0].repeat(32));
+        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, false).unwrap();
+        let wire_address = wire.as_ptr();
+
+        let update = |compressed: Vec<u8>, w, h| {
+            let mut rect = rect_header(0, 0, w, h, ENC_ZRLE);
+            rect.extend((compressed.len() as u32).to_be_bytes());
+            rect.extend(compressed);
+            rect
+        };
+        let first = update(zlib_chunk(&mut encoder, &[1, 10, 20, 30]), 8, 4);
+        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, false).unwrap();
+        let pixel_address = decoder.pixels.as_ptr();
+        let inflate_address = decoder.data.as_ptr();
+        assert_eq!(fb.lock().unwrap().bgra, [10, 20, 30, 255].repeat(32));
+
+        let resize = rect_header(0, 0, 3, 2, ENC_DESKTOP_SIZE);
+        read_rect(&mut std::io::Cursor::new(resize), &fb, &mut wire, &mut decoder, false).unwrap();
+        let second = update(zlib_chunk(&mut encoder, &[1, 40, 50, 60]), 3, 2);
+        read_rect(&mut std::io::Cursor::new(second), &fb, &mut wire, &mut decoder, false).unwrap();
+        assert_eq!(fb.lock().unwrap().bgra, [40, 50, 60, 255].repeat(6));
+        assert_eq!(wire.as_ptr(), wire_address);
+        assert_eq!(decoder.pixels.as_ptr(), pixel_address);
+        assert_eq!(decoder.data.as_ptr(), inflate_address);
+
+        let last = update(zlib_chunk(&mut encoder, &[0, 1, 2]), 3, 2);
+        assert!(read_rect(&mut std::io::Cursor::new(last), &fb, &mut wire, &mut decoder, false).is_err());
+        assert_eq!(fb.lock().unwrap().bgra, [40, 50, 60, 255].repeat(6));
+    }
+
+    #[test]
+    fn oversized_scratch_is_released_and_inflate_is_bounded() {
+        let mut scratch = Vec::with_capacity(MAX_RETAINED_SCRATCH + 1);
+        release_large_scratch(&mut scratch);
+        assert_eq!(scratch.capacity(), 0);
+
+        let mut comp = flate2::Compress::new(flate2::Compression::default(), true);
+        let mut dec = Zrle::new();
+        let large = zlib_chunk(&mut comp, &[0; 4096]);
+        let error = dec.decode(&large, 1, 1).unwrap_err();
+        assert!(error.to_string().contains("larger than the rectangle"));
     }
 
     #[test]
