@@ -160,7 +160,7 @@ The probe checks the connection and sign-in, the first picture, input (the serve
 clipboard both ways, file copy both ways (with a checksum), audio, and a desktop resize. Drive and printer redirection and multi-monitor
 layouts are not covered by this server; test those against a Windows host.
 
-The server sends the whole screen every 100 ms. With `RDP_TEST_SPARSE=1` it sends only the band the moving square crossed after the first picture, as servers that send dirty rectangles do; with `SEEMYMAC_SESSION_TIMING=1` the probe then reports far fewer bytes copied per update.
+The server sends the whole screen every 100 ms. With `RDP_TEST_SPARSE=1` it sends only the band the moving square crossed after the first picture, as servers that send dirty rectangles do; with `SEEMYMAC_SESSION_TIMING=1` the probe then reports far fewer bytes copied per update. `RDP_TEST_INTERVAL_MS` sets the time between pictures (100 ms by default), for example 4 to send faster than the display refreshes.
 
 ## Apple High Performance Protocol
 

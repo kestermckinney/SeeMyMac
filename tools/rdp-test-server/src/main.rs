@@ -49,12 +49,14 @@ struct Updates {
     sparse: bool,
     /// The square's left edge in the last picture sent, once a full picture has gone out.
     last_sq: Option<usize>,
+    /// RDP_TEST_INTERVAL_MS: time between pictures (default 100 ms).
+    interval: Duration,
 }
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
-        sleep(Duration::from_millis(100)).await;
+        sleep(self.interval).await;
         self.tick += 1;
         let (w, h) = *self.size.lock().unwrap();
         if (w, h) != self.current {
@@ -105,7 +107,8 @@ impl RdpServerDisplay for Handler {
     async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
         let current = *self.size.lock().unwrap();
         let sparse = std::env::var("RDP_TEST_SPARSE").as_deref() == Ok("1");
-        Ok(Box::new(Updates { tick: 0, size: self.size.clone(), current, sparse, last_sq: None }))
+        let interval = Duration::from_millis(std::env::var("RDP_TEST_INTERVAL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100));
+        Ok(Box::new(Updates { tick: 0, size: self.size.clone(), current, sparse, last_sq: None, interval }))
     }
 
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
