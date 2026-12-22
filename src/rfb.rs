@@ -5,6 +5,8 @@
 //! Diffie-Hellman (30). Supported encodings: ZRLE, Raw, CopyRect, DesktopSize and
 //! ExtendedDesktopSize (used to discover multiple monitors).
 
+mod tight;
+
 use crate::hp::{clipboard, filecopy};
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
 use anyhow::{anyhow, bail, Result};
@@ -480,10 +482,11 @@ impl Drop for Handle {
 /// Start connecting on a background thread; progress arrives through `Handle::events`.
 pub fn connect(cfg: Config) -> Handle {
     let offer_continuous = std::env::var_os("SEEMYMAC_VNC_CONTINUOUS_UPDATES").is_some_and(|v| v == "1");
-    connect_with_updates(cfg, offer_continuous)
+    let offer_tight = std::env::var_os("SEEMYMAC_VNC_TIGHT_JPEG").is_some_and(|v| v == "1");
+    connect_with_encodings(cfg, offer_continuous, offer_tight)
 }
 
-fn connect_with_updates(cfg: Config, offer_continuous: bool) -> Handle {
+fn connect_with_encodings(cfg: Config, offer_continuous: bool, offer_tight: bool) -> Handle {
     let (ev_tx, ev_rx) = channel();
     let (in_tx, in_rx) = channel();
     let timing = crate::session_timing::attempt("vnc").map(|attempt| attempt.stream(0));
@@ -494,7 +497,7 @@ fn connect_with_updates(cfg: Config, offer_continuous: bool) -> Handle {
     std::thread::Builder::new()
         .name(format!("rfb-{}", cfg.host))
         .spawn(move || {
-            let result = run(&cfg, &fb, &socket, in_rx, &ev_tx, offer_continuous);
+            let result = run(&cfg, &fb, &socket, in_rx, &ev_tx, offer_continuous, offer_tight);
             let _ = ev_tx.send(Event::Disconnected(result.err().map(|e| format!("{e:#}"))));
         })
         .expect("spawn rfb thread");
@@ -508,6 +511,7 @@ fn run(
     input: Receiver<Input>,
     events: &Sender<Event>,
     offer_continuous: bool,
+    offer_tight: bool,
 ) -> Result<()> {
     let stage = |t: String| {
         log::info!("{}: {t}", cfg.host);
@@ -535,7 +539,8 @@ fn run(
     stage(format!("Connected to “{}”. Waiting for the first screen image ({}×{})…", init.name, init.width, init.height));
     // Apple's dialect keeps the existing polling setup during this trial.
     let offer_continuous = offer_continuous && !init.apple;
-    send_setup(&mut stream, offer_continuous)?;
+    let offer_tight = !init.apple && offer_tight;
+    send_setup(&mut stream, offer_continuous, offer_tight)?;
     let apple = init.apple;
     if apple {
         // Apple's viewer information turns on its status pushes, which announce
@@ -598,7 +603,7 @@ fn run(
         }
     });
 
-    let result = read_loop(&mut stream, &writer, fb, events, &transfers, offer_continuous);
+    let result = read_loop(&mut stream, &writer, fb, events, &transfers, offer_continuous, offer_tight);
     stopped.store(true, std::sync::atomic::Ordering::Relaxed);
     result
 }
@@ -790,7 +795,7 @@ pub fn ard_client_reply(
     (out,)
 }
 
-fn send_setup<W: Write>(w: &mut W, offer_continuous: bool) -> Result<()> {
+fn send_setup<W: Write>(w: &mut W, offer_continuous: bool, offer_tight: bool) -> Result<()> {
     // 32 bpp, depth 24, little endian, true colour: R<<16 | G<<8 | B => BGRA in memory.
     let mut m = vec![0, 0, 0, 0, 32, 24, 0, 1];
     m.extend_from_slice(&255u16.to_be_bytes());
@@ -800,7 +805,8 @@ fn send_setup<W: Write>(w: &mut W, offer_continuous: bool) -> Result<()> {
     // SetEncodings
     let encs = [ENC_ZRLE, ENC_COPYRECT, ENC_RAW, ENC_EXT_DESKTOP_SIZE, ENC_DESKTOP_SIZE];
     m.extend_from_slice(&[2, 0]);
-    m.extend_from_slice(&(encs.len() as u16 + 2 * u16::from(offer_continuous)).to_be_bytes());
+    m.extend_from_slice(&(encs.len() as u16 + 2 * u16::from(offer_continuous) + 2 * u16::from(offer_tight)).to_be_bytes());
+    if offer_tight { m.extend_from_slice(&tight::ENCODING.to_be_bytes()); }
     for e in encs {
         m.extend_from_slice(&e.to_be_bytes());
     }
@@ -808,6 +814,7 @@ fn send_setup<W: Write>(w: &mut W, offer_continuous: bool) -> Result<()> {
         m.extend_from_slice(&ENC_FENCE.to_be_bytes());
         m.extend_from_slice(&ENC_CONTINUOUS_UPDATES.to_be_bytes());
     }
+    if offer_tight { m.extend_from_slice(&tight::QUALITY.to_be_bytes()); }
     w.write_all(&m)?;
     Ok(())
 }
@@ -874,12 +881,14 @@ fn read_loop(
     events: &Sender<Event>,
     transfers: &filecopy::Transfers,
     offer_continuous: bool,
+    offer_tight: bool,
 ) -> Result<()> {
     let mut mode = if offer_continuous { UpdateMode::Offered } else { UpdateMode::Polling };
     let mut received_update = false;
     let trace = crate::session_timing::enabled();
     let mut zrle = Zrle::new();
     let mut wire = Vec::new();
+    let mut tight = offer_tight.then(tight::Tight::default);
     let mut meter = StatsMeter::new();
     loop {
         match rd_u8(stream)? {
@@ -887,7 +896,7 @@ fn read_loop(
                 rd_u8(stream)?;
                 let rects = rd_u16(stream)?;
                 for _ in 0..rects {
-                    read_rect(stream, fb, &mut wire, &mut zrle, trace, offer_continuous)?;
+                    read_rect(stream, fb, &mut wire, &mut zrle, tight.as_mut(), trace, offer_continuous)?;
                 }
                 meter.busy(zrle.take_time());
                 meter.picture();
@@ -1044,7 +1053,7 @@ fn resize_rfb(frame: &mut Framebuffer, w: u32, h: u32, preserve: bool) {
     }
 }
 
-fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8>, zrle: &mut Zrle, trace: bool, preserve_on_resize: bool) -> Result<()> {
+fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8>, zrle: &mut Zrle, tight: Option<&mut tight::Tight>, trace: bool, preserve_on_resize: bool) -> Result<()> {
     let x = rd_u16(r)? as u32;
     let y = rd_u16(r)? as u32;
     let w = rd_u16(r)? as u32;
@@ -1072,6 +1081,11 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8
             write_rect(fb, trace, pixels.len(), |f| f.put_raw(x, y, w, h, pixels))?;
             release_large_scratch(&mut zrle.pixels);
             release_large_scratch(wire);
+        }
+        tight::ENCODING => {
+            let Some(tight) = tight else { bail!("server sent Tight without negotiation") };
+            let pixels = tight.read(r, w, h)?;
+            write_rect(fb, trace, pixels.len(), |f| f.put_raw(x, y, w, h, pixels))?;
         }
         ENC_COPYRECT => {
             let sx = rd_u16(r)? as u32;
@@ -1650,7 +1664,7 @@ mod tests {
                 expect_idle(s);
             });
             let cfg = Config { host: "127.0.0.1".into(), port, username: String::new(), password: String::new() };
-            let handle = connect_with_updates(cfg, true);
+            let handle = connect_with_encodings(cfg, true, false);
             wait_event(&handle, |event| matches!(event, Event::Disconnected(_)));
             server.join().unwrap();
             let frame = handle.fb.lock().unwrap();
@@ -1659,6 +1673,37 @@ mod tests {
             assert_eq!(&frame.bgra[(12 + 1) * 4..(12 + 2) * 4], &[40, 7, 9, 255]);
             assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &[71, 7, 9, 255]);
         }
+    }
+
+    #[test]
+    fn tight_offer_preserves_lossless_rectangles_on_the_wire() {
+        let (port, server) = fake_server_with_banner(b"RFB 003.008\n", vec![1], |_| true, |s| {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            read_exact_n(s, 20).unwrap();
+            let header = read_exact_n(s, 4).unwrap();
+            assert_eq!(header[0], 2);
+            let count = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let bytes = read_exact_n(s, count * 4).unwrap();
+            assert_eq!(&bytes[..4], &tight::ENCODING.to_be_bytes());
+            for encoding in [tight::QUALITY, ENC_RAW, ENC_COPYRECT, ENC_ZRLE] {
+                assert!(bytes.chunks_exact(4).any(|item| item == encoding.to_be_bytes()));
+            }
+            read_exact_n(s, 10).unwrap();
+            let mut update = vec![0, 0, 0, 3];
+            update.extend(rect_header(0, 0, 1, 1, tight::ENCODING));
+            update.extend([0x80, 9, 10, 11]);
+            update.extend(rect_header(1, 0, 1, 1, ENC_RAW));
+            update.extend([1, 2, 3, 0]);
+            update.extend(rect_header(2, 0, 2, 1, ENC_COPYRECT));
+            update.extend([0, 0, 0, 0]);
+            s.write_all(&update).unwrap();
+            read_exact_n(s, 10).unwrap();
+        });
+        let cfg = Config { host: "127.0.0.1".into(), port, username: String::new(), password: String::new() };
+        let handle = connect_with_encodings(cfg, false, true);
+        wait_event(&handle, |event| matches!(event, Event::Disconnected(_)));
+        server.join().unwrap();
+        assert_eq!(&handle.fb.lock().unwrap().bgra[..16], &[11, 10, 9, 255, 1, 2, 3, 255, 11, 10, 9, 255, 1, 2, 3, 255]);
     }
 
     fn wait_event(h: &Handle, pred: impl Fn(&Event) -> bool) -> Event {
@@ -2075,7 +2120,7 @@ mod tests {
         let mut encoder = flate2::Compress::new(flate2::Compression::default(), true);
         let mut first = rect_header(0, 0, 8, 4, ENC_RAW);
         first.extend([31, 47, 63, 0].repeat(32));
-        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, false, false).unwrap();
+        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
         let wire_address = wire.as_ptr();
 
         let update = |compressed: Vec<u8>, w, h| {
@@ -2085,22 +2130,22 @@ mod tests {
             rect
         };
         let first = update(zlib_chunk(&mut encoder, &[1, 10, 20, 30]), 8, 4);
-        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, false, false).unwrap();
+        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
         let pixel_address = decoder.pixels.as_ptr();
         let inflate_address = decoder.data.as_ptr();
         assert_eq!(fb.lock().unwrap().bgra, [10, 20, 30, 255].repeat(32));
 
         let resize = rect_header(0, 0, 3, 2, ENC_DESKTOP_SIZE);
-        read_rect(&mut std::io::Cursor::new(resize), &fb, &mut wire, &mut decoder, false, false).unwrap();
+        read_rect(&mut std::io::Cursor::new(resize), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
         let second = update(zlib_chunk(&mut encoder, &[1, 40, 50, 60]), 3, 2);
-        read_rect(&mut std::io::Cursor::new(second), &fb, &mut wire, &mut decoder, false, false).unwrap();
+        read_rect(&mut std::io::Cursor::new(second), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
         assert_eq!(fb.lock().unwrap().bgra, [40, 50, 60, 255].repeat(6));
         assert_eq!(wire.as_ptr(), wire_address);
         assert_eq!(decoder.pixels.as_ptr(), pixel_address);
         assert_eq!(decoder.data.as_ptr(), inflate_address);
 
         let last = update(zlib_chunk(&mut encoder, &[0, 1, 2]), 3, 2);
-        assert!(read_rect(&mut std::io::Cursor::new(last), &fb, &mut wire, &mut decoder, false, false).is_err());
+        assert!(read_rect(&mut std::io::Cursor::new(last), &fb, &mut wire, &mut decoder, None, false, false).is_err());
         assert_eq!(fb.lock().unwrap().bgra, [40, 50, 60, 255].repeat(6));
     }
 
