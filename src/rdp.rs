@@ -1739,6 +1739,73 @@ fn redirection(cfg: &Config) -> Result<Option<RdpdrChannel>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn graphics_pipeline_negotiates_composites_acknowledges_and_resets_without_avc() {
+        use super::{DecodedImage, Gfx, GraphicsPipelineClient};
+        use ironrdp_core::{decode, encode_vec};
+        use ironrdp_dvc::DvcProcessor;
+        use ironrdp_egfx::pdu::*;
+        use ironrdp_graphics::zgfx::wrap_uncompressed;
+        use ironrdp_pdu::geometry::ExclusiveRectangle;
+        use ironrdp_session::composite_graphics_pipeline;
+
+        let mut client = GraphicsPipelineClient::new(Box::new(Gfx), None);
+        let channel = 1;
+        let messages = client.start(channel).unwrap();
+        let [offer] = messages.as_slice() else { panic!("expected one graphics capability offer") };
+        let bytes = encode_vec(offer.as_ref()).unwrap();
+        let GfxPdu::CapabilitiesAdvertise(offer) = decode(&bytes).unwrap() else {
+            panic!("expected graphics capabilities");
+        };
+        let [capability] = offer.0.as_slice() else { panic!("expected one graphics capability set") };
+        let capability = capability.parsed().unwrap().unwrap();
+        assert!(matches!(capability, CapabilitySet::V8 { .. }));
+
+        let send = |client: &mut GraphicsPipelineClient, pdu| {
+            let payload = wrap_uncompressed(&encode_vec(&pdu).unwrap());
+            client.process(channel, &payload).unwrap()
+        };
+        send(&mut client, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&capability)));
+        assert!(!client.codec_capabilities().avc420);
+        assert!(!client.codec_capabilities().avc444);
+        let mut image = DecodedImage::new(super::PixelFormat::BgrA32, 2, 2);
+        send(&mut client, GfxPdu::ResetGraphics(ResetGraphicsPdu { width: 2, height: 2, monitors: vec![] }));
+        assert!(composite_graphics_pipeline(&mut client, &mut image).unwrap().reset);
+        send(&mut client, GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 0, width: 2, height: 2, pixel_format: PixelFormat::XRgb,
+        }));
+        send(&mut client, GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+            surface_id: 0, output_origin_x: 0, output_origin_y: 0,
+        }));
+        send(&mut client, GfxPdu::StartFrame(StartFramePdu {
+            timestamp: Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 }, frame_id: 12,
+        }));
+        send(&mut client, GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id: 0,
+            codec_id: Codec1Type::Uncompressed,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: ExclusiveRectangle { left: 0, top: 0, right: 2, bottom: 2 },
+            bitmap_data: [9, 17, 42, 255].repeat(4),
+        }));
+        assert!(composite_graphics_pipeline(&mut client, &mut image).unwrap().region.is_none());
+        let replies = send(&mut client, GfxPdu::EndFrame(EndFramePdu { frame_id: 12 }));
+        let [ack] = replies.as_slice() else { panic!("expected one frame acknowledgement") };
+        let bytes = encode_vec(ack.as_ref()).unwrap();
+        let GfxPdu::FrameAcknowledge(ack) = decode(&bytes).unwrap() else {
+            panic!("expected frame acknowledgement");
+        };
+        assert_eq!(ack.frame_id, 12);
+        assert_eq!(ack.total_frames_decoded, 1);
+        assert!(composite_graphics_pipeline(&mut client, &mut image).unwrap().region.is_some());
+        assert_eq!(image.data(), [9, 17, 42, 255].repeat(4));
+
+        send(&mut client, GfxPdu::ResetGraphics(ResetGraphicsPdu { width: 4, height: 3, monitors: vec![] }));
+        let update = composite_graphics_pipeline(&mut client, &mut image).unwrap();
+        assert!(update.reset);
+        assert!(update.region.is_none());
+        assert_eq!((image.width(), image.height()), (4, 3));
+    }
+
+    #[test]
     fn published_rectangles_cover_consecutive_framebuffer_versions() {
         use super::{publish, Damage, DecodedImage, Framebuffer, PixelFormat, Rect, Screen};
         use std::{sync::{Arc, Mutex}, time::Instant};
