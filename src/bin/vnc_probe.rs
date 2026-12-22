@@ -7,9 +7,45 @@
 //!
 //! The opt-in encodings follow the app's switches: SEEMYMAC_VNC_CONTINUOUS_UPDATES=1 and
 //! SEEMYMAC_VNC_TIGHT_JPEG=1 (RUST_LOG=see_my_mac=debug shows what the server confirmed).
+//!
+//! SEEMYMAC_PROBE_COUNT_BYTES=1 relays the connection through a local port and reports the bytes
+//! the server sent; SEEMYMAC_PROBE_SNAPSHOT=file.png saves the final picture.
 
 use see_my_mac::rfb::{self, Event};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Listen on a local port and relay one connection to `host:port`, counting the bytes the server
+/// sends. Returns the local port.
+fn counting_relay(host: String, port: u16, from_server: Arc<AtomicU64>) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("relay port");
+    let local = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((client, _)) = listener.accept() else { return };
+        let server = std::net::TcpStream::connect((host.as_str(), port)).expect("relay to server");
+        let _ = (client.set_nodelay(true), server.set_nodelay(true));
+        let (mut c_read, mut s_write) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = c_read.read(&mut buf) {
+                if n == 0 || s_write.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut s_read, mut c_write) = (server, client);
+        let mut buf = vec![0u8; 1 << 20];
+        while let Ok(n) = s_read.read(&mut buf) {
+            if n == 0 || c_write.write_all(&buf[..n]).is_err() {
+                break;
+            }
+            from_server.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    });
+    local
+}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("see_my_mac=info")).init();
@@ -35,6 +71,12 @@ fn main() {
         },
     };
     println!("connecting to {host}:{port} as {username:?}");
+    let received = Arc::new(AtomicU64::new(0));
+    let (host, port) = if std::env::var("SEEMYMAC_PROBE_COUNT_BYTES").as_deref() == Ok("1") {
+        ("127.0.0.1".to_string(), counting_relay(host, port, received.clone()))
+    } else {
+        (host, port)
+    };
     let t0 = Instant::now();
     let h = rfb::connect(rfb::Config { host, port, username, password });
     let end = t0 + Duration::from_secs(secs);
@@ -70,5 +112,18 @@ fn main() {
         std::thread::sleep(Duration::from_millis(20));
     }
     println!("[{:>5} ms] done, framebuffer version {last_version}", t0.elapsed().as_millis());
+    if std::env::var("SEEMYMAC_PROBE_COUNT_BYTES").as_deref() == Ok("1") {
+        let bytes = received.load(Ordering::Relaxed);
+        println!("server sent {bytes} bytes ({:.1} KB/s)", bytes as f64 / 1024.0 / t0.elapsed().as_secs_f64());
+    }
+    if let Some(path) = std::env::var_os("SEEMYMAC_PROBE_SNAPSHOT") {
+        let f = h.fb.lock().unwrap();
+        let rgba: Vec<u8> = f.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        match image::RgbaImage::from_raw(f.width, f.height, rgba).map(|img| img.save(&path)) {
+            Some(Ok(())) => println!("snapshot saved to {}", std::path::Path::new(&path).display()),
+            Some(Err(e)) => eprintln!("snapshot failed: {e}"),
+            None => eprintln!("snapshot failed: no picture"),
+        }
+    }
     h.close();
 }
