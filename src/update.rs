@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const GITHUB_RELEASE_URL: &str = "https://api.github.com/repos/kestermckinney/SeeMyMac/releases/latest";
 const USER_AGENT: &str = concat!("SeeMyMac-Updater/", env!("CARGO_PKG_VERSION"));
 
+/// The app came from a store, which updates it: no update checks, settings or commands.
+pub const MANAGED_BY_STORE: bool = cfg!(feature = "store");
+
 pub const GITHUB_PROJECT_URL: &str = "https://github.com/kestermckinney/SeeMyMac";
 
 /// A newer release with the installer for this platform.

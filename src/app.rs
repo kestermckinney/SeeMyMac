@@ -1566,7 +1566,7 @@ impl App {
 
     /// Whether SeeMyMac looks for updates by itself.
     fn auto_updates_on(&self) -> bool {
-        self.settings.check_updates
+        !crate::update::MANAGED_BY_STORE && self.settings.check_updates
     }
 
     /// At start-up: look for an update quietly, when the setting allows.
@@ -1604,6 +1604,9 @@ impl App {
     /// Check for a newer release on a background thread. `manual`: the user asked, so
     /// the answer is always shown; otherwise only a newer version is mentioned.
     pub fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if crate::update::MANAGED_BY_STORE {
+            return;
+        }
         if matches!(self.update, UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing) {
             return;
         }
@@ -2188,7 +2191,11 @@ impl App {
     }
 
     /// Open the folder holding a fetched item in the desktop's file manager.
-    pub fn show_in_folder(&mut self, path: &std::path::Path) {
+    pub fn show_in_folder(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if crate::settings::APP_SANDBOX {
+            cx.reveal_path(path); // through NSWorkspace, without starting another program
+            return;
+        }
         let dir = path.parent().unwrap_or(path);
         let opener = if cfg!(target_os = "windows") { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         if let Err(e) = std::process::Command::new(opener).arg(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {

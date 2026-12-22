@@ -1,10 +1,14 @@
 param(
-    [switch]$Debug
+    [switch]$Debug,
+    [switch]$Store
 )
 
 # Builds SeeMyMac for ARM64 and 32-bit x86 Windows and packs both into one Inno Setup
 # installer (target\installers\SeeMyMac-<version>-setup.exe) that installs the build matching
 # the PC's processor. The in-app updater downloads this same file.
+#
+# -Store builds the Microsoft Store flavor instead (Cargo feature "store", so no in-app updater)
+# and packs it with packaging\windows\store\build_store.ps1. That needs no Inno Setup.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -15,7 +19,7 @@ if (-not $iscc) {
     $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-if (-not $iscc) { throw 'Install Inno Setup 6 to build installers.' }
+if (-not $iscc -and -not $Store) { throw 'Install Inno Setup 6 to build installers.' }
 if (-not (Test-Path $cargo)) { throw 'Install Rust using rustup.' }
 if (-not $env:GPUI_FXC_PATH) {
     $env:GPUI_FXC_PATH = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" -ErrorAction SilentlyContinue |
@@ -45,10 +49,15 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Could not install $target." }
         $cargoArgs = @('build', '--locked', '--bin', 'see_my_mac', '--target', $target)
         if (-not $Debug) { $cargoArgs += '--release' }
+        if ($Store) { $cargoArgs += @('--features', 'store') }
         & $cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "Build failed for $target." }
         $binaries[$arch] = Join-Path $metadata.target_directory "$target\$profile\see_my_mac.exe"
         if (-not (Test-Path $binaries[$arch])) { throw "Missing $($binaries[$arch])." }
+    }
+    if ($Store) {
+        & (Join-Path $root 'packaging\windows\store\build_store.ps1') -BinaryArm64 $binaries.arm64 -BinaryX86 $binaries.x86 -Version $version
+        return
     }
     $suffix = if ($Debug) { '-debug' } else { '' }
     & $iscc "/DAppVersion=$version" "/DBinaryArm64=$($binaries.arm64)" "/DBinaryX86=$($binaries.x86)" "/DBuildSuffix=$suffix" (Join-Path $root 'packaging\windows\seemymac.iss')

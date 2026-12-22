@@ -261,26 +261,26 @@ fn build(app: &App) -> Vec<Menu> {
 
     let keys = KEY_COMBOS.iter().enumerate().map(|(i, c)| MenuItem::action(c.label, SendKeys { index: i })).collect();
 
+    let mut app_items = vec![MenuItem::action("About SeeMyMac", About)];
+    if !crate::update::MANAGED_BY_STORE {
+        app_items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+    }
+    app_items.extend([
+        MenuItem::separator(),
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide SeeMyMac", HideApp),
+        MenuItem::action("Hide Others", HideOthers),
+        MenuItem::action("Show All", ShowAll),
+        MenuItem::separator(),
+        MenuItem::action("Quit SeeMyMac", Quit),
+    ]);
+
     vec![
         // macOS names the first menu after the app.
-        Menu {
-            name: "SeeMyMac".into(),
-            items: vec![
-                MenuItem::action("About SeeMyMac", About),
-                MenuItem::action("Check for Updates…", CheckForUpdates),
-                MenuItem::separator(),
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::separator(),
-                MenuItem::os_submenu("Services", SystemMenuType::Services),
-                MenuItem::separator(),
-                MenuItem::action("Hide SeeMyMac", HideApp),
-                MenuItem::action("Hide Others", HideOthers),
-                MenuItem::action("Show All", ShowAll),
-                MenuItem::separator(),
-                MenuItem::action("Quit SeeMyMac", Quit),
-            ],
-            disabled: false,
-        },
+        Menu { name: "SeeMyMac".into(), items: app_items, disabled: false },
         Menu { name: "Connection".into(), items: conn_items, disabled: false },
         // Not "View": AppKit adds its own full-screen item to a menu with that name.
         Menu { name: "Session".into(), items: session_items, disabled: false },

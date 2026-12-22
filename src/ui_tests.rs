@@ -636,7 +636,7 @@ fn empty_state_renders_and_menu_opens_with_shortcut(cx: &mut TestAppContext) {
 /// With "Check for updates automatically" on, a running SeeMyMac looks again once the interval
 /// has passed; a version found during a remote session waits until the user is back on the start
 /// screen. Turned off, it never looks by itself.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(feature = "store")))]
 #[gpui::test]
 fn updates_are_checked_periodically_without_interrupting_a_session(cx: &mut TestAppContext) {
     // Real threads (the fake Mac, the update check) wake the UI.
@@ -691,7 +691,7 @@ fn updates_are_checked_periodically_without_interrupting_a_session(cx: &mut Test
     assert!(view.read_with(cx, |app, _| app.settings.last_update_check >= now));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "store")))]
 #[gpui::test]
 fn linux_update_notice_opens_the_github_project(cx: &mut TestAppContext) {
     // The update check wakes the UI from a background thread.
@@ -720,7 +720,7 @@ fn startup_update_respects_the_update_preference(cx: &mut TestAppContext) {
             app.auto_update_check(cx);
         });
         let checked_at = view.read_with(visual, |app, _| app.settings.last_update_check);
-        assert_eq!(checked_at > 0, enabled);
+        assert_eq!(checked_at > 0, enabled && !crate::update::MANAGED_BY_STORE, "a store build never checks");
     }
 }
 

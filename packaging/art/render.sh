@@ -5,6 +5,7 @@
 #   packaging/macos/background.png        Installer window background (620x418 pt, @2x)
 #   packaging/windows/wizard-*.bmp        Inno Setup side panel, 100/150/200 % scaling
 #   packaging/windows/wizard-small-*.bmp  Inno Setup header icon, 100/150/200 % scaling
+#   assets/icons/seemac-1024.png          the icon for the store packages
 #
 # The colours are SeeMyMac's own: the chrome and accent from src/view.rs and the icon's navy,
 # warm white and sea green from assets/icons/seemac.svg.
@@ -18,4 +19,5 @@ for pct in 100 150 200; do
     render "${ART}/wizard.svg" "${ROOT}/packaging/windows/wizard-${pct}.bmp" $((164 * pct / 100)) $((314 * pct / 100))
     render "${ROOT}/assets/icons/seemac.svg" "${ROOT}/packaging/windows/wizard-small-${pct}.bmp" $((55 * pct / 100)) $((55 * pct / 100))
 done
+render "${ROOT}/assets/icons/seemac.svg" "${ROOT}/assets/icons/seemac-1024.png" 1024 1024
 echo "Rendered the installer artwork."

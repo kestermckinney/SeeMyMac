@@ -1714,7 +1714,7 @@ fn redirection(cfg: &Config) -> Result<Option<RdpdrChannel>> {
     }
     if cfg.printer {
         // Jobs go to the default CUPS printer; with none set up they are saved as files instead.
-        let has_cups_default = std::process::Command::new("lpstat").arg("-d").output().map_or(false, |o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("destination:"));
+        let has_cups_default = !cfg!(all(feature = "store", target_os = "macos")) && std::process::Command::new("lpstat").arg("-d").output().map_or(false, |o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("destination:"));
         let target = if has_cups_default { PrintTarget::DefaultPrinter } else { PrintTarget::Folder(cfg.download_dir.clone()) };
         log::info!("RDP printer: jobs go to {target:?}");
         factory = factory.with_printer("SeeMyMac Printer".to_string(), target);

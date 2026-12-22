@@ -1,25 +1,26 @@
-# SeeMyMac 0.6.1
+# SeeMyMac 1.0.0
 
-This release brings back the Windows key from a Mac keyboard and speeds up scrolling from Linux.
+SeeMyMac now has an iPhone app, and the desktop app does less work to draw each screen update.
 
 ## New
 
-- **Scroll speed.** A new setting, Settings > Input > Scroll speed, makes the remote scroll up to four times as far for the wheel or touchpad.
+- **SeeMyMac for iPhone.** Connect to Macs with Apple High Performance or VNC, and to Windows and Linux computers with Remote Desktop. It has touch and trackpad pointer modes, clipboard sync, sound, several open sessions at once and a built-in Tailscale connection.
+- **Island opacity.** A slider in Settings > General sets how solid the floating toolbar looks.
+- **Show password.** Every password field has a button to show or hide what you typed.
 
-## Fixed
+## Improved
 
-- **The Windows key from a Mac (#10).** In Windows and Linux Remote Desktop sessions, Command is sent as Ctrl, so tapping it on its own did nothing. Tapping Command by itself now presses the Windows key, which opens the Start menu on Windows and the Activities overview on GNOME. Command with another key, a click or a scroll is still Ctrl.
-- **Slow scrolling from Linux (#9).** A Linux touchpad scrolled a Mac only a few lines per swipe since 0.6.0. It now goes about three times as far.
+- **Drawing.** Only the parts of the remote screen that changed are uploaded and redrawn, and SeeMyMac does less in the background while a session is idle.
 
 ## Installing on macOS
 
-1. Download `SeeMyMac-0.6.1-macOS.pkg` and open it. It is signed with a Developer ID and notarized by Apple, so it opens without a Gatekeeper warning.
+1. Download `SeeMyMac-1.0.0-macOS.pkg` and open it. It is signed with a Developer ID and notarized by Apple, so it opens without a Gatekeeper warning.
 2. Follow the installer. It puts **SeeMyMac** in the `Applications` folder inside your home folder (`~/Applications`) without asking for a password, which also lets SeeMyMac update itself.
 3. Open **SeeMyMac** from `~/Applications` (or Spotlight).
 
 ## Installing on Windows
 
-Download and run `SeeMyMac-0.6.1-setup.exe`. One installer covers both ARM64 and Intel/AMD PCs and installs for your account only, without administrator rights.
+Download and run `SeeMyMac-1.0.0-setup.exe`. One installer covers both ARM64 and Intel/AMD PCs and installs for your account only, without administrator rights.
 
 ## Installing on Linux
 

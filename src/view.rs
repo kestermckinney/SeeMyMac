@@ -589,7 +589,7 @@ impl App {
                 .border_color(if n.error { rgb(0xE5534B) } else { rgb(BORDER) })
                 .text_size(px(12.0))
                 .child(n.text.clone())
-                .children(reveal.map(|p| secondary_btn("file-note-show", "Show in folder").on_click(cx.listener(move |this, _, _, _| this.show_in_folder(&p)))))
+                .children(reveal.map(|p| secondary_btn("file-note-show", "Show in folder").on_click(cx.listener(move |this, _, _, cx| this.show_in_folder(&p, cx)))))
                 .children((!fetch.is_empty()).then(|| primary_btn("file-note-get", "Get").on_click(cx.listener(move |this, _, _, cx| this.fetch_mac_files(fetch.clone(), cx))))),
         )
     }

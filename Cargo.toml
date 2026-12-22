@@ -1,6 +1,6 @@
 [package]
 name = "see_my_mac"
-version = "0.6.1"
+version = "1.0.0"
 edition = "2021"
 # gpui 0.3 needs Rust 1.100 or newer; older toolchains stop here with a clear message.
 rust-version = "1.100"
@@ -17,6 +17,9 @@ exclude = ["tools"]
 # only the protocol code through the seemymac_ffi crate.
 default = ["desktop"]
 desktop = ["dep:gpui", "dep:gpui_platform"]
+# The Mac App Store and Microsoft Store builds (.github/workflows/store-release.yml): no in-app
+# updater, since the store updates the app. On macOS it also keeps to what the App Sandbox allows.
+store = ["desktop"]
 
 [dependencies]
 gpui = { version = "0.3.0", optional = true }

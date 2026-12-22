@@ -11,6 +11,8 @@ attaches them to a GitHub release with the file names the in-app updater expects
 | `release` | `ubuntu-latest` | creates the release from `packaging/RELEASE_NOTES.md` and attaches the files |
 | `pages` | `ubuntu-latest` | publishes the signed Flatpak repository to GitHub Pages |
 
+The same tag builds the App Store and Microsoft Store packages; see [STORES.md](STORES.md).
+
 The `flatpak` job also exports a signed OSTree repository. After the release is created,
 the `pages` job publishes it, with `packaging/linux/seemymac.flatpakrepo` and the icon, at
 `https://kestermckinney.github.io/SeeMyMac/flatpak/`. That is the remote Linux users add
@@ -35,9 +37,10 @@ installers and an unsigned Flatpak as workflow artifacts. Tag runs sign the Flat
 
 ## Cutting a release
 
-1. Update `version` in `Cargo.toml` and `<releases>` in
+1. Update `version` in `Cargo.toml` and `ios/core/Cargo.toml` (and `Cargo.lock`),
+   `MARKETING_VERSION` in `ios/project.yml`, and `<releases>` in
    `packaging/linux/io.github.kestermckinney.SeeMyMac.metainfo.xml`, and write
-   `packaging/RELEASE_NOTES.md`.
+   `packaging/RELEASE_NOTES.md` and `packaging/ci/STORE_WHATS_NEW.txt`.
 2. Commit and push, then tag `vX.Y.Z` on that commit and push the tag. The tag must
    match `version` in `Cargo.toml`; each job checks it.
 3. If a job fails, fix the cause and re-run it. To replace a file on a release that

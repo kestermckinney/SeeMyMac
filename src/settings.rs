@@ -129,6 +129,10 @@ pub fn scroll_speed_label(p: u32) -> String {
     if p == 100 { "Normal".into() } else { format!("{}× as fast", p as f32 / 100.0) }
 }
 
+/// The Mac App Store build runs in the App Sandbox: it can save to the Downloads folder but not
+/// to a folder typed in Settings, and it cannot start other programs.
+pub const APP_SANDBOX: bool = cfg!(all(feature = "store", target_os = "macos"));
+
 impl Settings {
     pub fn default_path() -> Option<PathBuf> {
         dirs::config_dir().map(|d| d.join("SeeMyMac").join("settings.json"))
@@ -172,7 +176,7 @@ impl Settings {
 
     /// The folder for files fetched from the Mac, with `~` expanded.
     pub fn download_path(&self) -> PathBuf {
-        let d = self.download_dir.trim();
+        let d = if APP_SANDBOX { "" } else { self.download_dir.trim() };
         let home = || dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         match d {
             "" => home().join("Downloads"),
