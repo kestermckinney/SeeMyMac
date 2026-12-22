@@ -248,6 +248,10 @@ impl Framebuffer {
 
     /// Publish a pixel change and record its area when tracking is enabled.
     pub(crate) fn mark(&mut self, r: Screen) {
+        self.mark_regions([r]);
+    }
+
+    pub(crate) fn mark_regions(&mut self, regions: impl IntoIterator<Item = Screen>) {
         let previous = self.version;
         self.version += 1;
         let Some(d) = &mut self.dirty else { return };
@@ -256,16 +260,17 @@ impl Framebuffer {
             _ => previous,
         };
         self.dirty_versions = Some((base, self.version));
-        if d.len() < MAX_DIRTY {
-            d.push(r);
-            return;
+        for region in regions {
+            if d.len() < MAX_DIRTY {
+                d.push(region);
+            } else {
+                let all = d.drain(..).fold(region, |a, b| {
+                    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                    Screen { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+                });
+                d.push(all);
+            }
         }
-        let union = |a: Screen, b: Screen| {
-            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-            Screen { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
-        };
-        let all = d.drain(..).fold(r, union);
-        d.push(all);
     }
 
     /// Damage is complete only if every version since the consumer's snapshot was tracked.

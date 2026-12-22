@@ -550,7 +550,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, trace: bool, stopping: &Arc<A
 
         let mut keys = Keys::default();
         let mut mouse = Mouse::default();
-        let mut dirty: Option<Rect> = None;
+        let mut dirty = Damage::default();
         let mut last_publish = Instant::now();
         let mut want_size: Option<(u32, u32)> = None;
         let mut last_resize = Instant::now();
@@ -699,7 +699,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, trace: bool, stopping: &Arc<A
                     ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).context("write to the server")?,
                     ActiveStageOutput::GraphicsUpdate(r) => {
                         let r = Rect { l: u32::from(r.left), t: u32::from(r.top), r: u32::from(r.right), b: u32::from(r.bottom) };
-                        dirty = Some(dirty.map_or(r, |d| d.union(r)));
+                        dirty.add(r);
                     }
                     ActiveStageOutput::MonitorLayout(mons) => {
                         let mut f = fb.lock().unwrap();
@@ -734,7 +734,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, trace: bool, stopping: &Arc<A
                                 f.bgra = vec![0; (w * h * 4) as usize];
                                 f.screens.clear();
                                 f.version += 1;
-                                dirty = Some(Rect { l: 0, t: 0, r: w - 1, b: h - 1 });
+                                dirty.reset(w, h);
                                 drop(f);
                                 framed.get_inner_mut().0.sock.set_read_timeout(Some(POLL))?;
                                 for f in sync_locks(&mut stage_, &mut image)? {
@@ -768,7 +768,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, trace: bool, stopping: &Arc<A
                 f.resize(w, h);
                 f.screens.retain(|s| s.x + s.w <= w && s.y + s.h <= h);
                 drop(f);
-                dirty = Some(Rect { l: 0, t: 0, r: w - 1, b: h - 1 });
+                dirty.reset(w, h);
                 publish(&image, fb, &mut dirty, &mut last_publish, true);
             }
             publish(&image, fb, &mut dirty, &mut last_publish, false);
@@ -949,19 +949,57 @@ struct Rect {
 }
 
 impl Rect {
+    fn area(self) -> u64 {
+        u64::from(self.r - self.l + 1) * u64::from(self.b - self.t + 1)
+    }
+
+    fn touches(self, other: Self) -> bool {
+        self.l <= other.r + 1 && other.l <= self.r + 1
+            && self.t <= other.b + 1 && other.t <= self.b + 1
+    }
+
     fn union(self, o: Rect) -> Rect {
         Rect { l: self.l.min(o.l), t: self.t.min(o.t), r: self.r.max(o.r), b: self.b.max(o.b) }
     }
 }
 
-/// Copy the changed part of the decoded desktop into the shared framebuffer and wake the UI.
-fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Option<Rect>, last: &mut Instant, force: bool) {
-    let Some(d) = *dirty else { return };
-    if !force && last.elapsed() < PUBLISH_EVERY {
+const MAX_DAMAGE_REGIONS: usize = 16;
+
+#[derive(Default)]
+struct Damage(smallvec::SmallVec<[Rect; MAX_DAMAGE_REGIONS]>);
+
+impl Damage {
+    fn add(&mut self, mut rect: Rect) {
+        if rect.l > rect.r || rect.t > rect.b { return; }
+        let mut index = 0;
+        while index < self.0.len() {
+            let other = self.0[index];
+            let union = rect.union(other);
+            if union.area() <= rect.area() + other.area() && rect.touches(other) {
+                self.0.swap_remove(index);
+                rect = union;
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        if self.0.len() == MAX_DAMAGE_REGIONS {
+            rect = self.0.drain(..).fold(rect, Rect::union);
+        }
+        self.0.push(rect);
+    }
+
+    fn reset(&mut self, width: u32, height: u32) {
+        self.0.clear();
+        self.0.push(Rect { l: 0, t: 0, r: width - 1, b: height - 1 });
+    }
+}
+
+/// Copy the changed parts of the decoded desktop into the shared framebuffer and wake the UI.
+fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Damage, last: &mut Instant, force: bool) {
+    if dirty.0.is_empty() || (!force && last.elapsed() < PUBLISH_EVERY) {
         return;
     }
-    *dirty = None;
-    *last = Instant::now();
     let (w, h) = (u32::from(image.width()), u32::from(image.height()));
     let requested = crate::session_timing::enabled().then(Instant::now);
     let mut f = fb.lock().unwrap();
@@ -969,19 +1007,25 @@ fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Optio
     if f.width != w || f.height != h || f.bgra.len() != (w * h * 4) as usize {
         return; // a resize is in flight; the next update repaints everything
     }
-    let (l, r, t, b) = (d.l.min(w - 1), d.r.min(w - 1), d.t.min(h - 1), d.b.min(h - 1));
+    *last = Instant::now();
     let data = image.data();
-    for y in t..=b {
-        let a = ((y * w + l) * 4) as usize;
-        let z = ((y * w + r + 1) * 4) as usize;
-        f.bgra[a..z].copy_from_slice(&data[a..z]);
-        for px in f.bgra[a..z].chunks_exact_mut(4) {
-            px[3] = 255;
+    let mut bytes = 0;
+    let regions = dirty.0.drain(..).map(|d| {
+        let (l, r, t, b) = (d.l.min(w - 1), d.r.min(w - 1), d.t.min(h - 1), d.b.min(h - 1));
+        for y in t..=b {
+            let a = ((y * w + l) * 4) as usize;
+            let z = ((y * w + r + 1) * 4) as usize;
+            f.bgra[a..z].copy_from_slice(&data[a..z]);
+            for px in f.bgra[a..z].chunks_exact_mut(4) {
+                px[3] = 255;
+            }
         }
-    }
-    f.mark(Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 });
+        bytes += ((r - l + 1) * (b - t + 1) * 4) as usize;
+        Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 }
+    }).collect::<smallvec::SmallVec<[Screen; MAX_DAMAGE_REGIONS]>>();
+    f.mark_regions(regions);
     if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, f.timing.as_mut()) {
-        timing.copied(((r - l + 1) * (b - t + 1) * 4) as usize, acquired.duration_since(requested), acquired.elapsed());
+        timing.copied(bytes, acquired.duration_since(requested), acquired.elapsed());
         f.published = Some(Instant::now());
     }
     f.wake();
@@ -1691,7 +1735,7 @@ fn redirection(cfg: &Config) -> Result<Option<RdpdrChannel>> {
 mod tests {
     #[test]
     fn published_rectangles_cover_consecutive_framebuffer_versions() {
-        use super::{publish, DecodedImage, Framebuffer, PixelFormat, Rect, Screen};
+        use super::{publish, Damage, DecodedImage, Framebuffer, PixelFormat, Rect, Screen};
         use std::{sync::{Arc, Mutex}, time::Instant};
 
         let mut frame = Framebuffer::default();
@@ -1705,9 +1749,10 @@ mod tests {
             Rect { l: 0, t: 0, r: 0, b: 0 },
             Rect { l: 6, t: 3, r: 7, b: 3 },
         ] {
-            let mut dirty = Some(changed);
+            let mut dirty = Damage::default();
+            dirty.add(changed);
             publish(&image, &fb, &mut dirty, &mut last, true);
-            assert!(dirty.is_none());
+            assert!(dirty.0.is_empty());
         }
         let frame = fb.lock().unwrap();
         assert_eq!(frame.version, base + 2);
@@ -1715,6 +1760,44 @@ mod tests {
             Screen { x: 0, y: 0, w: 1, h: 1 },
             Screen { x: 6, y: 3, w: 2, h: 1 },
         ].as_slice()));
+    }
+
+    #[test]
+    fn distant_damage_flushes_once_and_resize_replaces_pending_regions() {
+        use super::*;
+
+        let mut frame = Framebuffer::default();
+        frame.resize(64, 64);
+        frame.bgra.fill(77);
+        frame.dirty = Some(Vec::new());
+        let base = frame.version;
+        let fb = Arc::new(Mutex::new(frame));
+        let image = DecodedImage::new(PixelFormat::BgrA32, 64, 64);
+        let mut last = Instant::now();
+        let mut dirty = Damage::default();
+        dirty.add(Rect { l: 0, t: 0, r: 1, b: 1 });
+        dirty.add(Rect { l: 1, t: 0, r: 2, b: 1 });
+        dirty.add(Rect { l: 63, t: 63, r: 63, b: 63 });
+        assert_eq!(dirty.0.iter().map(|rect| rect.area()).sum::<u64>(), 7);
+        publish(&image, &fb, &mut dirty, &mut last, true);
+        {
+            let frame = fb.lock().unwrap();
+            assert_eq!(frame.version, base + 1);
+            assert_eq!(frame.dirty_since(base).unwrap().len(), 2);
+            assert_eq!(&frame.bgra[..12], &[0, 0, 0, 255].repeat(3));
+            assert_eq!(&frame.bgra[12..16], &[77; 4]);
+            assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &[0, 0, 0, 255]);
+        }
+
+        dirty.add(Rect { l: 63, t: 63, r: 63, b: 63 });
+        fb.lock().unwrap().resize(2, 2);
+        publish(&image, &fb, &mut dirty, &mut last, true);
+        assert_eq!(dirty.0.len(), 1);
+        dirty.reset(2, 2);
+        let image = DecodedImage::new(PixelFormat::BgrA32, 2, 2);
+        publish(&image, &fb, &mut dirty, &mut last, true);
+        assert!(dirty.0.is_empty());
+        assert_eq!(fb.lock().unwrap().bgra, [0, 0, 0, 255].repeat(4));
     }
 
     #[test]
