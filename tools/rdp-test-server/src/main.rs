@@ -44,6 +44,11 @@ struct Updates {
     tick: u32,
     size: Size,
     current: (u16, u16),
+    /// RDP_TEST_SPARSE=1: after the first full picture, send only the band the square moved
+    /// across (where it was and where it is), as a server sending dirty rectangles does.
+    sparse: bool,
+    /// The square's left edge in the last picture sent, once a full picture has gone out.
+    last_sq: Option<usize>,
 }
 
 #[async_trait::async_trait]
@@ -54,15 +59,22 @@ impl RdpServerDisplayUpdates for Updates {
         let (w, h) = *self.size.lock().unwrap();
         if (w, h) != self.current {
             self.current = (w, h);
+            self.last_sq = None; // the next picture is whole
             println!("RESIZE {w}x{h}");
             return Ok(Some(DisplayUpdate::Resize(DesktopSize { width: w, height: h })));
         }
         let (ww, hh) = (w as usize, h as usize);
-        // Whole-screen update: a fixed background and a square that moves.
+        // A fixed background and a square that moves: the whole screen, or (sparse) the band
+        // covering the square's old and new places.
         let sq = ((self.tick * 8) % (ww as u32).saturating_sub(40).max(1)) as usize;
-        let mut data = Vec::with_capacity(ww * hh * 4);
-        for y in 0..hh {
-            for x in 0..ww {
+        let (x0, y0, x1, y1) = match self.last_sq.filter(|_| self.sparse && hh >= 140) {
+            Some(old) => (old.min(sq), 100, (old.max(sq) + 40).min(ww), 140),
+            None => (0, 0, ww, hh),
+        };
+        self.last_sq = Some(sq);
+        let mut data = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            for x in x0..x1 {
                 let in_sq = x >= sq && x < sq + 40 && (100..140).contains(&y);
                 if in_sq {
                     data.extend_from_slice(&[0x00, 0xff, 0x00, 0xff]); // BGRA: green
@@ -72,13 +84,13 @@ impl RdpServerDisplayUpdates for Updates {
             }
         }
         Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
-            x: 0,
-            y: 0,
-            width: NonZeroU16::new(w).unwrap(),
-            height: NonZeroU16::new(h).unwrap(),
+            x: x0 as u16,
+            y: y0 as u16,
+            width: NonZeroU16::new((x1 - x0) as u16).unwrap(),
+            height: NonZeroU16::new((y1 - y0) as u16).unwrap(),
             format: PixelFormat::BgrA32,
             data: data.into(),
-            stride: NonZeroUsize::new(ww * 4).unwrap(),
+            stride: NonZeroUsize::new((x1 - x0) * 4).unwrap(),
         })))
     }
 }
@@ -92,7 +104,8 @@ impl RdpServerDisplay for Handler {
 
     async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
         let current = *self.size.lock().unwrap();
-        Ok(Box::new(Updates { tick: 0, size: self.size.clone(), current }))
+        let sparse = std::env::var("RDP_TEST_SPARSE").as_deref() == Ok("1");
+        Ok(Box::new(Updates { tick: 0, size: self.size.clone(), current, sparse, last_sq: None }))
     }
 
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
