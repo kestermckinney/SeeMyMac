@@ -27,6 +27,13 @@ impl SpanScreen {
             let _ = m.update(cx, move |_, main, cx| app.update(cx, |a, cx| a.end_span(main, cx)));
             true
         });
+        // As the main window does: the key-ups go to whichever window has the keyboard.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.app.update(cx, |a, _| a.release_keys());
+            }
+        })
+        .detach();
         Self { app, main, monitor, focus }
     }
 

@@ -1324,6 +1324,65 @@ fn apple_hp_session_streams_from_the_synthetic_source(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |a, _| a.st.no_sessions()));
 }
 
+/// New pictures leave the record of held modifiers alone, so letting go of Shift during an
+/// Apple HP session still sends its release.
+#[gpui::test]
+fn new_pictures_do_not_forget_a_held_shift(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _demo = demo_source();
+    let mut store = Store::load(None);
+    let mut c = Connection::blank("hp1".into());
+    c.host = "two-displays.invalid".into(); // whole pictures, as a real Mac sends
+    c.credentials = CredentialMode::Ask;
+    store.upsert(c);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
+    open_and_login(cx, &view, "hp1");
+    tick_until(cx, &view, "HP frame", |a| a.sessions["hp1"].status == Status::Connected && !a.sessions["hp1"].tiles.is_empty());
+    draw(cx);
+    cx.simulate_modifiers_change(gpui::Modifiers { shift: true, ..Default::default() });
+    let version = view.read_with(cx, |a, _| {
+        assert!(a.sessions["hp1"].remote_mods[0], "Shift is held on the Mac");
+        a.sessions["hp1"].seen_version
+    });
+    tick_until(cx, &view, "another HP picture", |a| a.sessions["hp1"].seen_version > version);
+    assert!(view.read_with(cx, |a, _| a.sessions["hp1"].remote_mods[0]), "still held after a new picture");
+    cx.simulate_modifiers_change(gpui::Modifiers::default());
+    assert!(!view.read_with(cx, |a, _| a.sessions["hp1"].remote_mods[0]));
+    cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("hp1", window, cx)));
+}
+
+/// Switching to another program with Shift and a key held: their releases go there, so both
+/// are let go on the remote when the window loses the keyboard.
+#[gpui::test]
+fn held_keys_are_released_when_the_window_loses_focus(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (port, rx) = fake_mac(64, 36, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected", |a| a.sessions["c1"].status == Status::Connected);
+    draw(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let shift = gpui::Modifiers { shift: true, ..Default::default() };
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke { modifiers: shift, key: "a".into(), key_char: Some("A".into()), ..Default::default() }, is_held: false, prefer_character_input: false });
+    cx.deactivate_window();
+    let has = |seen: &[u8], m: [u8; 8]| seen.windows(8).any(|w| w == m);
+    let (shift_up, a_up) = ([4, 0, 0, 0, 0, 0, 0xff, 0xe1], [4, 0, 0, 0, 0, 0, 0, 0x41]);
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut seen = vec![];
+    while Instant::now() < end && !(has(&seen, shift_up) && has(&seen, a_up)) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            seen = v;
+        }
+    }
+    assert!(has(&seen, [4, 1, 0, 0, 0, 0, 0xff, 0xe1]), "Shift went down");
+    assert!(has(&seen, shift_up), "Shift was released");
+    assert!(has(&seen, a_up), "the held key was released");
+    assert!(view.read_with(cx, |a, _| a.held_keys.is_empty()));
+    cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
+}
+
 /// Apple HP streams only the Mac's main physical display, so a Mac with two shows
 /// one monitor (its layout is remembered for VNC). With two virtual displays each
 /// is streamed separately: monitors 1, 2 and "Both" are all live. The synthetic
@@ -1702,6 +1761,66 @@ fn held_modifiers_from_key_events_reach_the_server(cx: &mut TestAppContext) {
         }
     }
     panic!("expected Shift and Control to surround the Left Arrow key events");
+}
+
+/// Letting go of Shift before the key it shifted: the key's release (or its next repeat) then
+/// has another name or character, but what was pressed is still released. GNOME's Remote
+/// Desktop holds Shift down for as long as a shifted character is.
+#[gpui::test]
+fn shifted_characters_are_released_when_shift_goes_up_first(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, Modifiers};
+    let (port, rx) = fake_mac(32, 18, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected", |a| a.sessions["c1"].status == Status::Connected);
+    draw(cx);
+    let shift = Modifiers { shift: true, ..Default::default() };
+    let none = Modifiers::default();
+    let stroke = |key: &str, c: &str, modifiers| Keystroke { modifiers, key: key.into(), key_char: Some(c.into()) };
+    let down = |keystroke, is_held| KeyDownEvent { keystroke, is_held, prefer_character_input: false };
+
+    // Shift+1, as macOS reports it: the key is "!" without Shift, and its release is "1".
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(down(stroke("!", "!", none), false));
+    cx.simulate_modifiers_change(none);
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("1", "1", none) });
+    assert!(view.read_with(cx, |a, _| a.held_keys.is_empty()));
+    // The same with the 2 key, held long enough to repeat as "2".
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(down(stroke("@", "@", none), false));
+    cx.simulate_modifiers_change(none);
+    cx.simulate_event(down(stroke("2", "2", none), true));
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("2", "2", none) });
+    // A letter keeps its name but repeats as another character.
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(down(stroke("a", "A", shift), false));
+    cx.simulate_modifiers_change(none);
+    cx.simulate_event(down(stroke("a", "a", none), true));
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("a", "a", none) });
+    // A letter held meanwhile is left alone by another key's renamed release.
+    cx.simulate_event(down(stroke("w", "w", none), false));
+    cx.simulate_event(down(stroke("#", "#", none), false));
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("3", "3", none) });
+    assert_eq!(view.read_with(cx, |a, _| a.held_keys.keys().cloned().collect::<Vec<_>>()), ["w"]);
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("w", "w", none) });
+
+    // Every key that went down came up, the last one included.
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut held = std::collections::BTreeSet::new();
+    let mut done = false;
+    while !done && Instant::now() < end {
+        let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
+        held.clear();
+        let mut pressed = std::collections::BTreeSet::new();
+        for w in bytes.windows(8).filter(|w| w[0] == 4 && w[1] < 2 && w[2..6] == [0; 4] && (w[6] == 0xff || (w[6] == 0 && w[7] >= 0x20))) {
+            let key = (w[6], w[7]);
+            if w[1] == 1 { held.insert(key); pressed.insert(key); } else { held.remove(&key); }
+        }
+        done = held.is_empty() && [b'!', b'@', b'2', b'A', b'a', b'#', b'w'].iter().all(|&c| pressed.contains(&(0, c)));
+    }
+    assert!(done, "still down on the server: {held:x?}");
+    cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
 }
 
 #[gpui::test]

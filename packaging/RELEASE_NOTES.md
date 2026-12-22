@@ -12,6 +12,10 @@ SeeMyMac now has an iPhone app, and the desktop app does less work to draw each 
 
 - **Drawing.** Only the parts of the remote screen that changed are uploaded and redrawn, and SeeMyMac does less in the background while a session is idle.
 
+## Fixed
+
+- **Shift stuck down on the remote computer.** Letting go of Shift just before a symbol key such as `!` could leave Shift pressed in GNOME Remote Desktop sessions. New pictures in Apple High Performance sessions, and switching to another window with a key held, could also leave Shift, Ctrl, Option or Command pressed.
+
 ## Installing on macOS
 
 1. Download `SeeMyMac-1.0.0-macOS.pkg` and open it. It is signed with a Developer ID and notarized by Apple, so it opens without a Gatekeeper warning.

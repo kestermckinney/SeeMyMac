@@ -86,7 +86,7 @@ pub struct Session {
     pub conn_id: String,
     pub status: Status,
     pub handle: Option<rfb::Handle>,
-    remote_mods: [bool; 4],
+    pub(crate) remote_mods: [bool; 4],
     pub user: String,
     pub pass: String,
     pub scaling: Scaling,
@@ -98,7 +98,7 @@ pub struct Session {
     pub size: (u32, u32),
     pub monitors: u32,
     pub tiles: Vec<Tile>,
-    seen_version: u64,
+    pub(crate) seen_version: u64,
     seen_mon: Option<Mon>,
     tile_eligible: bool,
     last_build: Instant,
@@ -480,6 +480,13 @@ impl App {
                 interval = next;
             }
         }));
+        // The key-ups go to whichever window has the keyboard, so let go of the keys on leaving.
+        cx.observe_window_activation(window, |a, window, _| {
+            if !window.is_window_active() {
+                a.release_keys();
+            }
+        })
+        .detach();
         // Closing the main window while spanning ends that connection, which closes the
         // full-screen windows on the other monitors too.
         let this = cx.entity().downgrade();
@@ -1009,7 +1016,6 @@ impl App {
                 // The handle is lent out so the refresh can update the session too.
                 if let Some(h) = s.handle.take() {
                     changed |= hp_refresh(s, &h, due, eff_mon, self.last_input, &mut retired);
-                    s.remote_mods = [false; 4];
                     s.handle = Some(h);
                 }
             } else if due && picture_changed {
@@ -2072,8 +2078,28 @@ impl App {
         log::debug!("key up: {} ({} keys held)", if ev.keystroke.key.chars().count() == 1 { "character key" } else { ev.keystroke.key.as_str() }, self.held_keys.len());
         if let Some(sym) = self.held_keys.remove(&ev.keystroke.key) {
             self.send(Input::Key { keysym: sym, down: false });
+        } else {
+            self.release_renamed_keys(&ev.keystroke.key);
         }
         self.sync_modifiers(ev.keystroke.modifiers);
+    }
+
+    /// `key` was released or repeated, but was never pressed under that name. A key other than
+    /// a-z is named after the character it types, so pressing or letting go of Shift while it is
+    /// down renames it ("!" is released as "1"). Which held key it was depends on the keyboard
+    /// layout, so all that can be renamed are released. A character left down is not harmless:
+    /// GNOME's Remote Desktop keeps Shift pressed for as long as a "!" is.
+    fn release_renamed_keys(&mut self, key: &str) {
+        let renamable = |k: &str| k.chars().count() == 1 && !k.chars().all(|c| c.is_ascii_lowercase());
+        if !renamable(key) {
+            return;
+        }
+        let renamed: Vec<String> = self.held_keys.keys().filter(|k| renamable(k)).cloned().collect();
+        for k in renamed {
+            if let Some(keysym) = self.held_keys.remove(&k) {
+                self.send(Input::Key { keysym, down: false });
+            }
+        }
     }
 
     fn forward_key(&mut self, ev: &KeyDownEvent, _from_shortcut: bool) {
@@ -2088,6 +2114,12 @@ impl App {
         log::debug!("key down: {} (key_char {}, repeat {})", if k.key.chars().count() == 1 { "character key" } else { k.key.as_str() }, if k.key_char.is_some() { "present" } else { "none" }, ev.is_held);
         if let Some(sym) = sym {
             self.last_input = Some(Instant::now());
+            // A repeat types another character once Shift changes: let go of the first one.
+            match self.held_keys.remove(&k.key) {
+                Some(old) if old != sym => self.send(Input::Key { keysym: old, down: false }),
+                None if ev.is_held => self.release_renamed_keys(&k.key),
+                _ => {}
+            }
             self.send(Input::Key { keysym: sym, down: true });
             // macOS sends no key-up for a key pressed while Command is held, so release it
             // now or the remote sees it stuck down (Cmd+C sent to Windows as Ctrl+C, say).
@@ -2150,6 +2182,17 @@ impl App {
                 self.send(Input::Key { keysym: rfb::KEYSYM_SUPER, down: false });
             }
         }
+    }
+
+    /// Let go of every key and modifier held on the remote: a window lost the keyboard, so
+    /// their releases will not arrive here.
+    pub fn release_keys(&mut self) {
+        for (_, keysym) in std::mem::take(&mut self.held_keys) {
+            self.send(Input::Key { keysym, down: false });
+        }
+        self.local_mods = Modifiers::default();
+        self.lone_super = false;
+        self.sync_modifiers(Modifiers::default());
     }
 
     fn sync_modifiers(&mut self, modifiers: Modifiers) {
