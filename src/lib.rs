@@ -34,6 +34,8 @@ pub mod settings;
 #[cfg(feature = "desktop")]
 pub mod shortcuts;
 #[cfg(feature = "desktop")]
+pub mod shots;
+#[cfg(feature = "desktop")]
 pub mod span;
 #[cfg(feature = "desktop")]
 pub mod update;

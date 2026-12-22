@@ -319,6 +319,8 @@ impl App {
                         "Looks for a new version at start-up and every 6 hours, and asks before installing it. Check for updates under About works either way."
                     }))
                     .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Connections"))
+                    .child(form_row("Save a screenshot after connecting", self.dropdown("s-shots", vec!["Yes".into(), "No".into()], if st.save_screenshots { 0 } else { 1 }, Rc::new(|this, i| this.set_save_screenshots(i == 0)), cx)))
+                    .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Shows each computer's last screen in its box. The pictures stay on this computer; choosing No deletes them."))
                     .child(form_row("Reconnect attempts", self.settings_cycle("s-reconnect", &RECONNECT_CHOICES, st.max_reconnects, |n| if n == 0 { "Never reconnect".into() } else { format!("Up to {n}") }, |s, v| s.max_reconnects = v, cx)))
                     .child(form_row(
                         "Saved passwords",

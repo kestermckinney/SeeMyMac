@@ -473,11 +473,7 @@ impl App {
             .child(div().flex_1())
             .children(mon_sel)
             .child(div().px(px(8.0)).text_color(rgb(MUTED)).flex_none().child(res))
-            .child(tool_btn("btn-switch", "").child(svg().path("ui/switch.svg").size(px(16.0)).text_color(rgb(TEXT))).on_click(cx.listener(|this, _, window, cx| {
-                this.st.toggle_view(View::Switcher);
-                window.focus(&this.focus, cx);
-                cx.notify();
-            })))
+            .child(tool_btn("btn-switch", "").child(svg().path("ui/switch.svg").size(px(16.0)).text_color(rgb(TEXT))).on_click(cx.listener(|this, _, window, cx| this.toggle_boxes(window, cx))))
             .when(self.active_session().map_or(false, |s| s.status == Status::Connected && s.virtual_pending.is_some()), |d| {
                 d.child(tool_btn("btn-virtual", "Use virtual display").on_click(cx.listener(|this, _, _, cx| this.use_virtual_display(cx))))
             })
@@ -694,17 +690,7 @@ impl App {
         let area = self.area.get();
         let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
         let Some(id) = self.st.active.clone() else {
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(14.0))
-                .child(div().text_size(px(16.0)).font_weight(FontWeight::MEDIUM).child("No active sessions"))
-                .child(div().text_color(rgb(MUTED)).child("Open a saved connection or create a new one."))
-                .child(primary_btn("open-connections", "Open connections").on_click(cx.listener(|this, _, window, cx| this.toggle_menu(window, cx))))
-                .into_any_element();
+            return self.start_screen(cx);
         };
         let mon = self.st.monitor(&id);
         let Some(s) = self.sessions.get(&id) else { return div().into_any_element() };
@@ -934,15 +920,48 @@ impl App {
                 .on_click(cx.listener(|this, _, _, cx| this.quit(cx))))
     }
 
-    fn switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut cards = div().flex().flex_wrap().justify_center().gap(px(16.0)).p(px(24.0));
-        for (i, id) in self.st.open.iter().enumerate() {
-            let (Some(c), Some(s)) = (self.store.get(id), self.sessions.get(id)) else { continue };
-            let sid = id.clone();
-            let current = self.st.active.as_deref() == Some(id.as_str());
+    /// With no session open, the boxes fill the window.
+    fn start_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("start")
+            .debug_selector(|| "start".into())
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .min_h_full()
+                    // Clear of the pull tab.
+                    .pt(px(if self.st.pinned { 0.0 } else { PULL_H }))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .when(self.store.connections.is_empty(), |d| d.child(div().text_color(rgb(MUTED)).child("No saved connections yet.")))
+                    .child(self.boxes(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// A box for every saved connection: the live picture of an open one, otherwise its last
+    /// screenshot. A dot marks the open ones, green once connected.
+    fn boxes(&self, cx: &mut Context<Self>) -> Div {
+        let mut cards = div().w_full().flex().flex_wrap().justify_center().gap(px(16.0)).p(px(24.0));
+        for (i, c) in self.store.connections.iter().enumerate() {
+            let s = self.sessions.get(&c.id);
+            let sid = c.id.clone();
+            let current = self.st.active.as_deref() == Some(c.id.as_str());
+            let picture = s.and_then(|s| s.tiles.first()).map(|t| &t.image).or_else(|| self.shots.get(&c.id));
+            // The shortcut for an open session; anything but "Connected" is spelled out.
+            let note = match (s, self.st.open.iter().position(|o| *o == c.id)) {
+                (Some(s), _) if s.status != Status::Connected => s.status.label().to_string(),
+                (Some(_), Some(n)) if n < 9 => self.settings.shortcuts.label_with(Action::GoToSession, &(n + 1).to_string()),
+                _ => String::new(),
+            };
             cards = cards.child(
                 div()
                     .id(("card", i))
+                    .debug_selector(move || format!("card-{i}"))
                     .w(px(244.0))
                     .rounded(px(10.0))
                     .bg(rgb(SURFACE))
@@ -951,14 +970,10 @@ impl App {
                     .cursor_pointer()
                     .overflow_hidden()
                     .hover(|st| st.border_color(rgb(ACCENT_DARK)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.st.switch_to(&sid);
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }))
-                    .child(div().w_full().h(px(137.0)).bg(rgb(0x000000)).flex().items_center().justify_center().child(match s.tiles.first() {
-                        Some(t) => img(t.image.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
-                        None => div().text_color(rgb(MUTED)).child(s.status.label()).into_any_element(),
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_connection(&sid, window, cx)))
+                    .child(div().w_full().h(px(137.0)).bg(rgb(0x000000)).flex().items_center().justify_center().child(match picture {
+                        Some(image) => img(image.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                        None => svg().path("ui/connections.svg").size(px(40.0)).text_color(rgb(BORDER)).into_any_element(),
                     }))
                     .child(
                         div()
@@ -966,13 +981,13 @@ impl App {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(dot(status_color(&s.status)))
-                            .child(div().flex_1().truncate().child(c.display_name().to_string()))
-                            .child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(if i < 9 { self.settings.shortcuts.label_with(Action::GoToSession, &(i + 1).to_string()) } else { String::new() })),
+                            .when_some(s, |d, s| d.child(div().debug_selector(move || format!("card-dot-{i}")).child(dot(status_color(&s.status)))))
+                            .child(div().flex_1().min_w_0().truncate().child(c.display_name().to_string()))
+                            .child(div().flex_none().text_size(px(11.0)).text_color(rgb(MUTED)).child(note)),
                     ),
             );
         }
-        cards = cards.child(
+        cards.child(
             div()
                 .id("card-new")
                 .w(px(244.0))
@@ -988,7 +1003,11 @@ impl App {
                 .hover(|s| s.border_color(rgb(ACCENT_DARK)).text_color(rgb(TEXT)))
                 .on_click(cx.listener(|this, _, window, cx| this.new_connection_dialog(window, cx)))
                 .child("+  New connection"),
-        );
+        )
+    }
+
+    /// The boxes over the current session.
+    fn switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("switcher")
             .debug_selector(|| "switcher".into())
@@ -999,11 +1018,9 @@ impl App {
             .bottom_0()
             .bg(rgba(0x010409E6))
             .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
+            .overflow_y_scroll()
             .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx)))
-            .child(div().id("switcher-inner").on_click(|_, _, cx| cx.stop_propagation()).child(cards))
+            .child(div().w_full().min_h_full().flex().items_center().justify_center().child(div().id("switcher-inner").max_w_full().on_click(|_, _, cx| cx.stop_propagation()).child(self.boxes(cx))))
     }
 
     /// "Find computers": what Bonjour has found so far. Clicking one fills in the host name.

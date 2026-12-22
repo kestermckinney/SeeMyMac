@@ -8,6 +8,7 @@ use crate::rdp;
 use crate::rfb::{self, Event, Input};
 use crate::settings::Settings;
 use crate::shortcuts::Action;
+use crate::shots::{Shots, SHOT_DELAY};
 use crate::state::{AppState, Mon, View};
 use crate::vault;
 use gpui::*;
@@ -100,6 +101,8 @@ pub struct Session {
     seen_mon: Option<Mon>,
     last_build: Instant,
     ever_connected: bool,
+    /// When to take this connection's screenshot (once each time it connects).
+    shot_at: Option<Instant>,
     /// Apple HP: the connection wants a virtual display, but the session starts on
     /// the Mac's own screen (so a locked Mac's login window is visible) and moves to
     /// the virtual display of this size when the user asks.
@@ -253,6 +256,8 @@ pub struct App {
     pub pull_width: Rc<Cell<f32>>,
     pub st: AppState,
     pub sessions: HashMap<String, Session>,
+    /// The last screenshot of each connection, for the boxes view.
+    pub shots: Shots,
     pub focus: FocusHandle,
     pub field: Field,
     pub(crate) field_cursor: Option<(Field, usize)>,
@@ -332,7 +337,7 @@ fn now_secs() -> u64 {
 }
 
 /// Build a gpui image from tightly packed BGRA pixels.
-fn make_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+pub(crate) fn make_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1))))
 }
@@ -346,6 +351,8 @@ impl App {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let (wake, woken) = async_channel::bounded::<()>(1);
+        let shown = store.connections.iter().filter(|_| settings.save_screenshots).map(|c| c.id.as_str());
+        let shots = Shots::load(settings.screenshots_dir(), shown);
         let mut app = Self {
             wake,
             store,
@@ -374,6 +381,7 @@ impl App {
             pull_width: Rc::new(Cell::new(0.0)),
             st: AppState::new(),
             sessions: HashMap::new(),
+            shots,
             focus,
             field: Field::None,
             field_cursor: None,
@@ -466,6 +474,7 @@ impl App {
                 seen_mon: None,
                 last_build: Instant::now(),
                 ever_connected: false,
+                shot_at: None,
                 virtual_pending: None,
                 virtual_size: (1920, 1080),
                 virtual_offered: false,
@@ -712,6 +721,7 @@ impl App {
                         s.status = Status::Connected;
                         s.attempts = 0;
                         s.ever_connected = true;
+                        s.shot_at = self.settings.save_screenshots.then(|| Instant::now() + SHOT_DELAY);
                         s.size = (width, height);
                         // A 5K/6K screen decodes slowly in software (input feels laggy):
                         // offer the virtual display once, for after logging in.
@@ -910,6 +920,22 @@ impl App {
             for image in retired {
                 cx.drop_image(image, Some(window));
             }
+            if s.shot_at.map_or(false, |t| Instant::now() >= t) {
+                if let Some(t) = s.tiles.first() {
+                    s.shot_at = None;
+                    self.shots.capture(&id, t.image.clone());
+                }
+            }
+        }
+        for (id, png) in self.shots.take_ready() {
+            // The connection may have been deleted, or screenshots turned off, meanwhile.
+            if self.settings.save_screenshots && self.store.get(&id).is_some() {
+                self.shots.store(&id, &png);
+                changed = true;
+            }
+        }
+        for image in self.shots.take_retired() {
+            cx.drop_image(image, Some(window));
         }
         if layout_learnt {
             self.persist();
@@ -1061,6 +1087,37 @@ impl App {
         cx.notify();
     }
 
+    // ----- boxes ------------------------------------------------------------
+
+    /// The boxes button. With no session open the boxes already fill the window.
+    pub fn toggle_boxes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.st.no_sessions() {
+            self.st.close_overlay();
+        } else {
+            self.st.toggle_view(View::Switcher);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Settings: keep screenshots or not. Turning it off deletes the saved ones.
+    pub fn set_save_screenshots(&mut self, on: bool) {
+        self.settings.save_screenshots = on;
+        self.save_settings();
+        if on {
+            for s in self.sessions.values_mut().filter(|s| s.status == Status::Connected) {
+                s.shot_at = Some(Instant::now());
+            }
+        } else {
+            for s in self.sessions.values_mut() {
+                s.shot_at = None;
+            }
+            for c in &self.store.connections {
+                self.shots.remove(&c.id);
+            }
+        }
+    }
+
     // ----- menu / quick connect --------------------------------------------
 
     pub fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1200,6 +1257,10 @@ impl App {
         } else {
             vault::delete(&id);
         }
+        // Pointed at another computer: the old one's screenshot would mislead.
+        if self.store.get(&id).map_or(false, |old| (&old.host, &old.port) != (&c.host, &c.port)) {
+            self.shots.remove(&id);
+        }
         self.store.upsert(c);
         self.persist();
         if connect {
@@ -1225,6 +1286,7 @@ impl App {
         self.release_session(&id, window, cx);
         self.st.close_session(&id);
         vault::delete(&id);
+        self.shots.remove(&id);
         self.store.delete(&id);
         self.persist();
         self.leave_dialog();
@@ -1341,6 +1403,7 @@ impl App {
         self.release_session(id, window, cx);
         self.st.close_session(id);
         vault::delete(id);
+        self.shots.remove(id);
         self.store.delete(id);
         self.persist();
         self.st.set_view(View::Manage);
