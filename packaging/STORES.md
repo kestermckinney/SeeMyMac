@@ -5,7 +5,7 @@ starts the installer release (`RELEASING.md`) starts it.
 
 | Job | Output |
 | --- | --- |
-| `windows` | `SeeMyMac-X.Y.Z.msixbundle` (ARM64 and x86, signed later by the Store) |
+| `windows` | `SeeMyMac-X.Y.Z.msixbundle` (ARM64, x64 and x86, signed later by the Store) |
 | `macos` | `SeeMyMac-X.Y.Z-<build>-AppStore.pkg` (universal, sandboxed) |
 | `ios` | `SeeMyMac.ipa` |
 | `app-store-connect` | uploads both Apple builds; submits them for review when `STORE_SUBMIT` is `true` |

@@ -19,6 +19,8 @@ pub mod auth;
 pub mod clipboard;
 pub mod crypto;
 pub mod decode;
+#[cfg(target_os = "windows")]
+pub mod winvideo;
 pub mod filecopy;
 pub mod negotiate;
 pub mod net;

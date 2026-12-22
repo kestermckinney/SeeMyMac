@@ -1,4 +1,4 @@
-# Packs the ARM64 and x86 store builds into one Microsoft Store bundle:
+# Packs the ARM64, x64 and x86 store builds into one Microsoft Store bundle:
 #   target\installers\SeeMyMac-<version>.msixbundle
 # tools\build-installers.ps1 -Store builds the binaries and then runs this. The bundle is left
 # unsigned, because the Store signs it.
@@ -11,6 +11,7 @@
 
 param(
     [Parameter(Mandatory)][string]$BinaryArm64,
+    [Parameter(Mandatory)][string]$BinaryX64,
     [Parameter(Mandatory)][string]$BinaryX86,
     [Parameter(Mandatory)][string]$Version,
     [switch]$Local
@@ -64,7 +65,7 @@ $icon.Dispose()
 
 # --- One package per architecture, then the bundle
 $template = Get-Content (Join-Path $PSScriptRoot 'AppxManifest.xml.in') -Raw
-foreach ($build in @(@('arm64', $BinaryArm64), @('x86', $BinaryX86))) {
+foreach ($build in @(@('arm64', $BinaryArm64), @('x64', $BinaryX64), @('x86', $BinaryX86))) {
     $arch, $binary = $build
     $layout = Join-Path $work $arch
     New-Item -ItemType Directory -Force $layout | Out-Null

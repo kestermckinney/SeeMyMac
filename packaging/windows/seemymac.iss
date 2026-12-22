@@ -1,10 +1,13 @@
 #ifndef AppVersion
   #error AppVersion must be supplied
 #endif
-; One installer for every Windows PC: it carries the ARM64 and the 32-bit x86 builds and
-; installs the one that suits the processor (x86 also covers 64-bit Intel/AMD PCs).
+; One installer for every Windows PC: it carries the ARM64, x64 and 32-bit x86 builds and
+; installs the one that suits the processor.
 #ifndef BinaryArm64
   #error BinaryArm64 (the aarch64-pc-windows-msvc see_my_mac.exe) must be supplied
+#endif
+#ifndef BinaryX64
+  #error BinaryX64 (the x86_64-pc-windows-msvc see_my_mac.exe) must be supplied
 #endif
 #ifndef BinaryX86
   #error BinaryX86 (the i686-pc-windows-msvc see_my_mac.exe) must be supplied
@@ -35,11 +38,16 @@ WizardSmallImageFile=wizard-small-100.bmp,wizard-small-150.bmp,wizard-small-200.
 LicenseFile=..\..\LICENSE
 ; x86compatible: any PC that runs x86 programs (x86, x64 and ARM64 Windows).
 ArchitecturesAllowed=x86compatible
-ArchitecturesInstallIn64BitMode=arm64
+; The ARM64 and x64 builds install in 64-bit mode. With PrivilegesRequired=lowest the folder
+; ({userpf}) and uninstall entry (HKCU) are the same in both modes, so an x64 install replaces an
+; earlier x86 one in place.
+ArchitecturesInstallIn64BitMode=x64compatible
 
 [Files]
 Source: "{#BinaryArm64}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: IsArm64; Flags: ignoreversion
-Source: "{#BinaryX86}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: not IsArm64; Flags: ignoreversion
+; IsX64OS is false on ARM64 Windows, which can also run x64 programs but gets its native build.
+Source: "{#BinaryX64}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: IsX64OS; Flags: ignoreversion
+Source: "{#BinaryX86}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: not IsArm64 and not IsX64OS; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

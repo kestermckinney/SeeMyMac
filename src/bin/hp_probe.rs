@@ -13,6 +13,9 @@
 //! keysym, and "disp:N" / "disp:all" asks the Mac to stream display N (0-based) or
 //! all of them; "wait" skips a step, "pass" types the password and Return (to
 //! unlock the Mac) and "virt" / "virt:WxH" moves to a virtual display mid-session.
+//! On Windows, `hp_probe --hw` reports the PC's hardware video decoding support instead
+//! (src/hp/winvideo.rs).
+//!
 //! SEEMYMAC_PROBE_CLIP="text" puts that text on the Mac's clipboard
 //! 2 s after the first picture; the Mac's clipboard is reported (as a length, and
 //! whether it matches) whenever it changes.
@@ -24,6 +27,10 @@ use std::time::{Duration, Instant};
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("see_my_mac=debug")).init();
     let mut args = std::env::args().skip(1);
+    #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--hw") {
+        return print!("{}", hp::winvideo::probe());
+    }
     if std::env::args().nth(1).as_deref() == Some("--decode") {
         return replay(&std::env::args().nth(2).expect("--decode FILE"));
     }

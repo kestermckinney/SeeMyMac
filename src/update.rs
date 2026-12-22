@@ -56,7 +56,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 }
 
 /// Whether `name` is this platform's installer, given the file names of the release's links.
-/// Windows: `SeeMyMac-<ver>-setup.exe`, one installer that picks the ARM64 or x86 build for
+/// Windows: `SeeMyMac-<ver>-setup.exe`, one installer that picks the ARM64, x64 or x86 build for
 /// the PC it runs on (debug installers, `-debug-setup.exe`, are never offered).
 /// macOS: `SeeMyMac-<ver>-macOS.zip` (a universal, signed and notarized app bundle).
 fn is_platform_asset(name: &str) -> bool {

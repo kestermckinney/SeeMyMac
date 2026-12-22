@@ -3,7 +3,7 @@ param(
     [switch]$Store
 )
 
-# Builds SeeMyMac for ARM64 and 32-bit x86 Windows and packs both into one Inno Setup
+# Builds SeeMyMac for ARM64, x64 and 32-bit x86 Windows and packs all three into one Inno Setup
 # installer (target\installers\SeeMyMac-<version>-setup.exe) that installs the build matching
 # the PC's processor. The in-app updater downloads this same file.
 #
@@ -38,7 +38,7 @@ if (-not (Get-Command nasm.exe -ErrorAction SilentlyContinue)) {
 $metadata = & $cargo metadata --manifest-path (Join-Path $root 'Cargo.toml') --locked --no-deps --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed.' }
 $version = ($metadata.packages | Where-Object { $_.name -eq 'see_my_mac' } | Select-Object -First 1).version
-$targets = [ordered]@{ arm64 = 'aarch64-pc-windows-msvc'; x86 = 'i686-pc-windows-msvc' }
+$targets = [ordered]@{ arm64 = 'aarch64-pc-windows-msvc'; x64 = 'x86_64-pc-windows-msvc'; x86 = 'i686-pc-windows-msvc' }
 $profile = if ($Debug) { 'debug' } else { 'release' }
 $binaries = @{}
 Push-Location $root
@@ -56,10 +56,10 @@ try {
         if (-not (Test-Path $binaries[$arch])) { throw "Missing $($binaries[$arch])." }
     }
     if ($Store) {
-        & (Join-Path $root 'packaging\windows\store\build_store.ps1') -BinaryArm64 $binaries.arm64 -BinaryX86 $binaries.x86 -Version $version
+        & (Join-Path $root 'packaging\windows\store\build_store.ps1') -BinaryArm64 $binaries.arm64 -BinaryX64 $binaries.x64 -BinaryX86 $binaries.x86 -Version $version
         return
     }
     $suffix = if ($Debug) { '-debug' } else { '' }
-    & $iscc "/DAppVersion=$version" "/DBinaryArm64=$($binaries.arm64)" "/DBinaryX86=$($binaries.x86)" "/DBuildSuffix=$suffix" (Join-Path $root 'packaging\windows\seemymac.iss')
+    & $iscc "/DAppVersion=$version" "/DBinaryArm64=$($binaries.arm64)" "/DBinaryX64=$($binaries.x64)" "/DBinaryX86=$($binaries.x86)" "/DBuildSuffix=$suffix" (Join-Path $root 'packaging\windows\seemymac.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Installer creation failed.' }
 } finally { Pop-Location }

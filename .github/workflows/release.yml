@@ -86,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Builds the ARM64 and x86 binaries and packs them into SeeMyMac-<version>-setup.exe.
+      # Builds the ARM64, x64 and x86 binaries and packs them into SeeMyMac-<version>-setup.exe.
       # Installs Inno Setup, NASM, LLVM and the ARM64 C++ tools on the runner first.
       - name: Build the installer
         shell: pwsh

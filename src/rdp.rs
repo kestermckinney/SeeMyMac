@@ -996,7 +996,7 @@ impl Damage {
 }
 
 /// Preserve composed RGB and guarantee opaque pixels for the desktop and mobile renderers.
-fn copy_opaque_row(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn copy_opaque_row(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     for (output, input) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
         output.copy_from_slice(&[input[0], input[1], input[2], 255]);

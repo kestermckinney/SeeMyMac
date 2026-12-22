@@ -25,7 +25,7 @@ $tools = @('nasm', 'llvm')
 if (-not $Store) { $tools += 'innosetup' }
 Invoke-Checked 'Chocolatey' { choco install -y --no-progress @tools }
 
-# The C++ tools for the ARM64 and x86 targets.
+# The C++ tools for the ARM64, x64 and x86 targets.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { throw 'Visual Studio with the C++ tools was not found on this runner.' }

@@ -45,3 +45,5 @@ pub mod view;
 
 #[cfg(all(test, feature = "desktop"))]
 mod ui_tests;
+#[cfg(test)]
+mod arch_bench;

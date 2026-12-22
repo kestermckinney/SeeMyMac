@@ -6,7 +6,7 @@ attaches them to a GitHub release with the file names the in-app updater expects
 | Job | Runner | Output |
 | --- | --- | --- |
 | `flatpak` | `ubuntu-latest` in the `flatpak-github-actions:freedesktop-25.08` container | `SeeMyMac.flatpak` (signed) |
-| `windows` | `windows-2022` | `SeeMyMac-X.Y.Z-setup.exe` (ARM64 and x86, unsigned) |
+| `windows` | `windows-2022` | `SeeMyMac-X.Y.Z-setup.exe` (ARM64, x64 and x86, unsigned) |
 | `macos` | `macos-15` | `SeeMyMac-X.Y.Z-macOS.zip` and `.pkg` (signed, notarized, stapled) |
 | `release` | `ubuntu-latest` | creates the release from `packaging/RELEASE_NOTES.md` and attaches the files |
 | `pages` | `ubuntu-latest` | publishes the signed Flatpak repository to GitHub Pages |
@@ -76,13 +76,13 @@ installed users trust the published one.
 ### Windows
 
 On a Windows PC with the tools listed under *Building* in the README (Inno Setup 6, NASM,
-LLVM/Clang, and Visual Studio's C++ tools for ARM64 and x86):
+LLVM/Clang, and Visual Studio's C++ tools for ARM64 and x64/x86):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\build-installers.ps1
 ```
 
-The two optimized builds take about 45 minutes each. `packaging/ci/build-windows.ps1`
+The three optimized builds take about 45 minutes each. `packaging/ci/build-windows.ps1`
 installs those tools on a fresh runner and then runs the same script.
 
 ### macOS
