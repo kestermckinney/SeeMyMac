@@ -42,10 +42,6 @@ ArchitecturesAllowed=x86compatible
 ; ({userpf}) and uninstall entry (HKCU) are the same in both modes, so an x64 install replaces an
 ; earlier x86 one in place.
 ArchitecturesInstallIn64BitMode=x64compatible
-; An x64 install over an x86 one cannot append to that install's uninstall log, so Setup would add a
-; second uninstaller (unins001) and leave the first behind on uninstall. Every version installs the
-; same files, so a fresh log loses nothing.
-UninstallLogMode=overwrite
 
 [Files]
 Source: "{#BinaryArm64}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: IsArm64; Flags: ignoreversion
@@ -88,6 +84,27 @@ begin
       WaitForSingleObject(Handle, 30000);
       CloseHandle(Handle);
     end;
+  end;
+end;
+
+function GetBinaryType(lpApplicationName: String; var lpBinaryType: DWORD): Boolean;
+  external 'GetBinaryTypeW@kernel32.dll stdcall';
+
+// A 64-bit install cannot append to the uninstall log of a 32-bit one (an x64 upgrade over an
+// earlier x86 install) and would add a second uninstaller, unins001, leaving the first behind when
+// uninstalling. Every version installs the same files, so remove the old uninstaller and start afresh.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Exe: String;
+  Kind: DWORD;
+begin
+  Result := '';
+  Exe := ExpandConstant('{app}\see_my_mac.exe');
+  if Is64BitInstallMode and FileExists(Exe) and GetBinaryType(Exe, Kind) and (Kind = 0) then // SCS_32BIT_BINARY
+  begin
+    Log('Replacing a 32-bit install: removing its uninstaller so the 64-bit install starts a new log.');
+    DeleteFile(ExpandConstant('{app}\unins000.exe'));
+    DeleteFile(ExpandConstant('{app}\unins000.dat'));
   end;
 end;
 
