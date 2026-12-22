@@ -388,6 +388,7 @@ const HEVC_AUD: [u8; 3] = [35 << 1, 1, 0x50];
 
 pub struct HevcDecoder {
     dec: Option<rust_h265::Decoder>,
+    narrowed_planes: [Vec<u8>; 3],
     /// The latest VPS, SPS and PPS (Apple sends them in-band before each IRAP).
     params: [Option<Vec<u8>>; 3],
     await_key: bool,
@@ -402,7 +403,7 @@ pub struct HevcDecoder {
 
 impl HevcDecoder {
     pub fn new(params: &[Vec<u8>]) -> Self {
-        let mut d = Self { dec: None, params: [None, None, None], await_key: true, reset_pending: false, in_flight: 0, fed_at: Default::default(), latency: Default::default() };
+        let mut d = Self { dec: None, narrowed_planes: Default::default(), params: [None, None, None], await_key: true, reset_pending: false, in_flight: 0, fed_at: Default::default(), latency: Default::default() };
         for p in params {
             d.set_param(p);
         }
@@ -532,7 +533,7 @@ impl HevcDecoder {
             }
             newest = Some(f);
         }
-        Ok(newest.map(|f| hevc_to_bgra(&f, bgra)))
+        Ok(newest.map(|f| hevc_to_bgra(&f, bgra, &mut self.narrowed_planes)))
     }
 
     /// Wait for every picture in flight and return the newest (tests, replay).
@@ -547,33 +548,36 @@ impl HevcDecoder {
             self.mark_broken();
             return Err(anyhow::anyhow!("HEVC decode error: {e}"));
         }
-        Ok(newest.map(|f| hevc_to_bgra(&f, bgra)))
+        Ok(newest.map(|f| hevc_to_bgra(&f, bgra, &mut self.narrowed_planes)))
     }
 }
 
-fn hevc_to_bgra(f: &rust_h265::Frame, bgra: &mut Vec<u8>) -> Picture {
-    use rust_h265::PixelData;
+fn narrow_plane<'a>(plane: &'a rust_h265::PixelData, shift: u32, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    match plane {
+        rust_h265::PixelData::U8(samples) => samples,
+        rust_h265::PixelData::U16(samples) => {
+            scratch.resize(samples.len(), 0);
+            for (out, &sample) in scratch.iter_mut().zip(samples) {
+                *out = (sample >> shift).min(255) as u8;
+            }
+            scratch
+        }
+    }
+}
+
+fn hevc_to_bgra(f: &rust_h265::Frame, bgra: &mut Vec<u8>, planes: &mut [Vec<u8>; 3]) -> Picture {
     let full = f.chroma_format_idc == 3;
     let (w, h) = (f.width as usize, f.height as usize);
     let half = f.width > HALVE_ABOVE;
-    let convert = |y: &[u8], u: &[u8], v: &[u8], bgra: &mut Vec<u8>| {
-        if half {
-            planes_to_bgra_half(y, u, v, w, h, full, bgra)
-        } else {
-            planes_to_bgra(y, u, v, w, h, full, bgra)
-        }
-    };
-    match (&f.y, &f.u, &f.v) {
-        (PixelData::U8(y), PixelData::U8(u), PixelData::U8(v)) => convert(y, u, v, bgra),
-        _ => {
-            // 10/12-bit: drop the extra precision.
-            let shift = f.bit_depth.saturating_sub(8) as u32;
-            let narrow = |p: &PixelData| match p {
-                PixelData::U8(v) => v.clone(),
-                PixelData::U16(v) => v.iter().map(|&s| (s >> shift).min(255) as u8).collect(),
-            };
-            convert(&narrow(&f.y), &narrow(&f.u), &narrow(&f.v), bgra);
-        }
+    let shift = f.bit_depth.saturating_sub(8) as u32;
+    let [y_scratch, u_scratch, v_scratch] = planes;
+    let y = narrow_plane(&f.y, shift, y_scratch);
+    let u = narrow_plane(&f.u, shift, u_scratch);
+    let v = narrow_plane(&f.v, shift, v_scratch);
+    if half {
+        planes_to_bgra_half(y, u, v, w, h, full, bgra);
+    } else {
+        planes_to_bgra(y, u, v, w, h, full, bgra);
     }
     if half {
         Picture { width: f.width / 2, height: f.height / 2, scale: 2, hardware: None }
@@ -783,6 +787,66 @@ pub fn self_test() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_bit_depth_planes_reuse_storage_and_borrow_eight_bit_input() {
+        use rust_h265::PixelData;
+        let mut scratch = Vec::new();
+        let wide = PixelData::U16(vec![0, 256, 1023, 1024]);
+        assert_eq!(narrow_plane(&wide, 2, &mut scratch), [0, 64, 255, 255]);
+        let storage = scratch.as_ptr();
+        let bytes = vec![19, 23];
+        let borrowed = bytes.as_ptr();
+        let narrow = PixelData::U8(bytes);
+        assert_eq!(narrow_plane(&narrow, 2, &mut scratch).as_ptr(), borrowed);
+        let smaller = PixelData::U16(vec![512, 68, 3]);
+        assert_eq!(narrow_plane(&smaller, 2, &mut scratch), [128, 17, 0]);
+        assert_eq!(scratch.as_ptr(), storage);
+    }
+
+    #[test]
+    fn high_bit_depth_conversion_matches_padded_cpu_reference_at_odd_size() {
+        use rust_h265::PixelData;
+
+        let (w, h) = (3usize, 5usize);
+        let mut bgra = vec![];
+        let mut scratch = Default::default();
+        let mut decoder = rust_h265::Decoder::new();
+        let mut frame = rust_h265::parse_annex_b(include_bytes!("testdata/selftest444.h265"))
+            .into_iter()
+            .find_map(|nal| decoder.decode_nal(&nal).unwrap())
+            .or_else(|| decoder.flush())
+            .expect("self-test picture");
+        frame.width = w as u32;
+        frame.height = h as u32;
+        for (full_chroma, bit_depth) in [(true, 10), (false, 12)] {
+            let (cw, ch) = if full_chroma { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+            let y: Vec<u8> = (0..w * h).map(|i| (i * 37) as u8).collect();
+            let u: Vec<u8> = (0..cw * ch).map(|i| (i * 59 + 80) as u8).collect();
+            let v: Vec<u8> = (0..cw * ch).map(|i| (i * 19 + 90) as u8).collect();
+            let widen = |samples: &[u8]| {
+                PixelData::U16(samples.iter().map(|&sample| u16::from(sample) << (bit_depth - 8)).collect())
+            };
+            frame.y = widen(&y);
+            frame.u = widen(&u);
+            frame.v = widen(&v);
+            frame.bit_depth = bit_depth;
+            frame.chroma_format_idc = if full_chroma { 3 } else { 1 };
+            let picture = hevc_to_bgra(&frame, &mut bgra, &mut scratch);
+            assert_eq!((picture.width, picture.height, picture.scale), (3, 5, 1));
+
+            let pad = |samples: &[u8], width: usize| {
+                samples.chunks_exact(width).flat_map(|row| row.iter().copied().chain([3])).collect::<Vec<_>>()
+            };
+            let mut expected = vec![0; w * h * 4];
+            if full_chroma {
+                yuv444_to_bgra(&pad(&y, w), &pad(&u, cw), &pad(&v, cw), w + 1, w, h, &mut expected);
+            } else {
+                yuv_to_bgra(&pad(&y, w), &pad(&u, cw), &pad(&v, cw), w + 1, cw + 1, cw + 1, w, h, &mut expected);
+            }
+            assert_eq!(bgra, expected);
+        }
+    }
 
     #[test]
     fn grey_and_primaries_convert() {
