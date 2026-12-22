@@ -338,37 +338,53 @@ fn now_secs() -> u64 {
 /// Build a gpui image from tightly packed BGRA pixels.
 fn make_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
     let buf = image::RgbaImage::from_raw(w, h, bgra)?;
-    Some(Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1))))
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])))
 }
 
-/// GPUI images are immutable. Reuse untouched monitor images and rebuild affected monitors
-/// from the authoritative framebuffer.
-fn refresh_monitor_images(
+enum MonitorPixels {
+    Reuse(Tile),
+    Copy { monitor: usize, size: (u32, u32), pixels: Vec<u8> },
+}
+
+/// Take an owned snapshot of the affected monitors. GPUI takes ownership of the copied
+/// pixels when the snapshot is turned into images.
+fn stage_monitors(
     frame: &rfb::Framebuffer,
     rects: &[(usize, rfb::Screen)],
     previous: &[Tile],
     damage: Option<&[rfb::Screen]>,
-) -> Option<(Vec<Tile>, usize)> {
+) -> Option<(SmallVec<[MonitorPixels; 2]>, usize)> {
     if frame.bgra.len() != frame.width as usize * frame.height as usize * 4 {
         return None;
     }
     let mut bytes = 0;
-    let mut tiles = Vec::with_capacity(rects.len());
+    let mut staged = SmallVec::new();
     for (index, &(monitor, r)) in rects.iter().enumerate() {
-        let size = (r.w, r.h);
-        if let Some(tile) = previous.get(index).filter(|tile| tile.monitor == monitor && tile.size == size) {
+        if let Some(tile) = previous.get(index).filter(|tile| tile.monitor == monitor && tile.size == (r.w, r.h)) {
             if damage.is_some_and(|damage| !damage.iter().any(|d|
                 r.x < d.x + d.w && d.x < r.x + r.w && r.y < d.y + d.h && d.y < r.y + r.h
             )) {
-                tiles.push(tile.clone());
+                staged.push(MonitorPixels::Reuse(tile.clone()));
                 continue;
             }
         }
         let pixels = frame.crop(r);
         bytes += pixels.len();
-        tiles.push(Tile { image: make_image(r.w, r.h, pixels)?, size, monitor, resolution: size });
+        staged.push(MonitorPixels::Copy { monitor, size: (r.w, r.h), pixels });
     }
-    Some((tiles, bytes))
+    Some((staged, bytes))
+}
+
+impl MonitorPixels {
+    fn into_tile(self) -> Option<Tile> {
+        match self {
+            Self::Reuse(tile) => Some(tile),
+            Self::Copy { monitor, size, pixels } => {
+                let image = make_image(size.0, size.1, pixels)?;
+                Some(Tile { image, size, monitor, resolution: size })
+            }
+        }
+    }
 }
 
 impl App {
@@ -956,18 +972,16 @@ impl App {
                 }
             } else if due && (version != s.seen_version || s.seen_mon != Some(eff_mon) || s.tiles.is_empty()) {
                 let t0 = Instant::now();
-                let arrived;
                 let trace = crate::session_timing::enabled();
-                let (tiles, copied_version, bytes) = {
+                let (staged, size, origins, copied_version, arrived, bytes) = {
                     let mut f = h.fb.lock().unwrap();
                     let acquired = trace.then(Instant::now);
-                    arrived = f.published;
                     let n = f.screens.len();
-                    let rects: Vec<(usize, rfb::Screen)> = match (eff_mon, n) {
+                    let rects: SmallVec<[(usize, rfb::Screen); 2]> = match (eff_mon, n) {
                         (Mon::All, n) if n > 1 => (0..n).map(|i| (i, f.monitor_rect(i))).collect(),
-                        (Mon::Two, n) if n > 1 => vec![(1, f.monitor_rect(1))],
-                        (_, n) if n > 1 => vec![(0, f.monitor_rect(0))],
-                        _ => vec![(0, f.monitor_rect(usize::MAX))],
+                        (Mon::Two, n) if n > 1 => smallvec::smallvec![(1, f.monitor_rect(1))],
+                        (_, n) if n > 1 => smallvec::smallvec![(0, f.monitor_rect(0))],
+                        _ => smallvec::smallvec![(0, f.monitor_rect(usize::MAX))],
                     };
                     let size = (f.width, f.height);
                     let origins: Vec<_> = rects.iter().map(|(m, r)| (*m, r.x as u16, r.y as u16)).collect();
@@ -976,25 +990,31 @@ impl App {
                     } else {
                         None
                     };
-                    let Some((tiles, bytes)) = refresh_monitor_images(&f, &rects, &s.tiles, damage) else {
+                    let Some((staged, bytes)) = stage_monitors(&f, &rects, &s.tiles, damage) else {
                         // Retry from the authoritative pixels. Keep the old images and pending damage.
                         s.seen_mon = None;
                         continue;
                     };
+                    // Later writes start a fresh damage interval while images are built.
                     f.clear_dirty();
-                    s.size = size;
-                    s.offset = origins.first().map_or((0, 0), |&(_, x, y)| (x, y));
-                    s.origins = origins;
-                    let published = f.published;
-                    let copied_version = f.version;
                     if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
                         timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
-                        if !tiles.is_empty() && bytes > 0 {
-                            timing.handoff(copied_version, published);
-                        }
                     }
-                    (tiles, copied_version, bytes)
+                    (staged, size, origins, f.version, f.published, bytes)
                 };
+                let Some(tiles) = staged.into_iter().map(MonitorPixels::into_tile).collect::<Option<Vec<_>>>() else {
+                    // The consumed snapshot could not be displayed. Rebuild from current pixels.
+                    s.seen_mon = None;
+                    continue;
+                };
+                if trace && bytes > 0 {
+                    if let Some(timing) = h.fb.lock().unwrap().timing.as_mut() {
+                        timing.handoff(copied_version, arrived);
+                    }
+                }
+                s.size = size;
+                s.offset = origins.first().map_or((0, 0), |&(_, x, y)| (x, y));
+                s.origins = origins;
                 let old_tiles = std::mem::replace(&mut s.tiles, tiles);
                 for (index, old) in old_tiles.into_iter().enumerate() {
                     if !s.tiles.get(index).is_some_and(|tile| Arc::ptr_eq(&tile.image, &old.image)) {
@@ -2542,7 +2562,7 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
     if due {
         for (stream, fb) in std::iter::once(&h.fb).chain(h.fb2.as_ref()).enumerate() {
             let t0 = Instant::now();
-            let (frame, arrived) = {
+            let (bgra, size, resolution, version, arrived, traced) = {
                 let mut f = fb.lock().unwrap();
                 let acquired = f.timing.as_ref().map(|_| Instant::now());
                 let seen = if stream == 0 { &mut s.seen_version } else { &mut s.seen_stream2 };
@@ -2553,20 +2573,23 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
                 let (w, ht) = (f.width, f.height);
                 let bgra = if f.whole_frames { std::mem::take(&mut f.bgra) } else { f.crop(f.monitor_rect(usize::MAX)) };
                 let resolution = f.displays.iter().find(|d| Some(d.id) == f.showing).map_or((w, ht), |d| (d.width, d.height));
-                let ok = w > 0 && bgra.len() == (w * ht * 4) as usize;
                 let bytes = if f.whole_frames { 0 } else { bgra.len() };
-                let frame = ok.then(|| make_image(w, ht, bgra).map(|image| Tile { image, size: (w, ht), monitor: stream, resolution })).flatten();
-                let published = f.published;
-                let version = f.version;
                 if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
                     timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
-                    if frame.is_some() {
-                        timing.handoff(version, published);
-                    }
                 }
-                (frame, published)
+                (bgra, (w, ht), resolution, f.version, f.published, acquired.is_some())
             };
-            let Some(tile) = frame else { continue };
+            let (w, ht) = size;
+            if w == 0 || ht == 0 || bgra.len() != w as usize * ht as usize * 4 {
+                continue;
+            }
+            let Some(image) = make_image(w, ht, bgra) else { continue };
+            if traced {
+                if let Some(timing) = fb.lock().unwrap().timing.as_mut() {
+                    timing.handoff(version, arrived);
+                }
+            }
+            let tile = Tile { image, size, monitor: stream, resolution };
             if stream == 0 {
                 s.size = tile.size;
             }
@@ -2735,6 +2758,53 @@ impl WheelAccum {
             n
         };
         (take(&mut self.x, dx), take(&mut self.y, dy))
+    }
+}
+
+#[cfg(test)]
+mod framebuffer_snapshot_tests {
+    use super::{rfb, stage_monitors};
+
+    #[test]
+    fn staged_pixels_survive_a_concurrent_resize() {
+        use std::sync::{Mutex, mpsc};
+
+        let mut frame = rfb::Framebuffer::default();
+        frame.dirty = Some(Vec::new());
+        frame.resize(8, 4);
+        frame.bgra.fill(42);
+        let shared = Mutex::new(frame);
+        let (staged, resized) = mpsc::channel();
+        let (pixels, old_version) = std::thread::scope(|scope| {
+            let shared = &shared;
+            scope.spawn(move || {
+                resized.recv().unwrap();
+                let mut frame = shared.lock().unwrap();
+                frame.resize(4, 8);
+                frame.bgra.fill(77);
+            });
+            let (pixels, old_version) = {
+                let mut frame = shared.lock().unwrap();
+                let rect = frame.monitor_rect(0);
+                let (pixels, bytes) = stage_monitors(&frame, &[(0, rect)], &[], None).unwrap();
+                assert_eq!(bytes, 8 * 4 * 4);
+                frame.clear_dirty();
+                (pixels, frame.version)
+            };
+            staged.send(()).unwrap();
+            // Wait for the writer to finish before constructing the image from the old snapshot.
+            (pixels, old_version)
+        });
+        let image = pixels.into_iter().next().unwrap().into_tile().unwrap();
+        assert_eq!(image.size, (8, 4));
+        assert_eq!(image.image.as_bytes(0).unwrap(), &[42; 128]);
+        let frame = shared.lock().unwrap();
+        assert_eq!(frame.version, old_version + 1);
+        assert_eq!(frame.dirty_since(old_version), Some([frame.monitor_rect(0)].as_slice()));
+        let (pixels, _) = stage_monitors(&frame, &[(0, frame.monitor_rect(0))], &[image], None).unwrap();
+        let image = pixels.into_iter().next().unwrap().into_tile().unwrap();
+        assert_eq!(image.size, (4, 8));
+        assert_eq!(image.image.as_bytes(0).unwrap(), &[77; 128]);
     }
 }
 
