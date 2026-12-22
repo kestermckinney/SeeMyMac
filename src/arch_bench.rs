@@ -99,9 +99,15 @@ fn arch_benchmark() {
     let (w, h) = (1920usize, 1080usize);
     let (y, u, v) = (pattern(w * h, 1), pattern(w * h / 4, 2), pattern(w * h / 4, 3));
     let mut out = vec![0u8; w * h * 4];
-    time("yuv420_to_bgra_1080p", || yuv_to_bgra(&y, &u, &v, w, w / 2, w / 2, w, h, &mut out));
+    time("yuv420_to_bgra_1080p", || {
+        yuv_to_bgra(&y, &u, &v, w, w / 2, w / 2, w, h, &mut out);
+        std::hint::black_box(&mut out);
+    });
     let (u4, v4) = (pattern(w * h, 4), pattern(w * h, 5));
-    time("yuv444_to_bgra_1080p", || yuv444_to_bgra(&y, &u4, &v4, w, w, h, &mut out));
+    time("yuv444_to_bgra_1080p", || {
+        yuv444_to_bgra(&y, &u4, &v4, w, w, h, &mut out);
+        std::hint::black_box(&mut out);
+    });
 
     // The bundled H.264 (64×48) and HEVC 4:4:4 (160×96) clips, 20 passes per sample.
     let h264 = split_annex_b(include_bytes!("hp/testdata/selftest.h264"));
@@ -150,7 +156,9 @@ fn arch_benchmark() {
     let mut dst = vec![0u8; w * h * 4];
     time("rdp_opaque_copy_1080p", || {
         for (d, s) in dst.chunks_exact_mut(w * 4).zip(src.chunks_exact(w * 4)) {
-            crate::rdp::copy_opaque_row(d, s);
+            crate::rdp::copy_opaque_row(d, std::hint::black_box(s));
         }
+        // Otherwise the optimiser drops copies nothing reads.
+        std::hint::black_box(&mut dst);
     });
 }
