@@ -4,6 +4,7 @@ use super::{grow_scratch, rd_u8};
 use anyhow::{bail, ensure, Result};
 use image::{codecs::jpeg::JpegDecoder, ImageDecoder};
 use std::io::{Cursor, Read};
+use std::time::{Duration, Instant};
 
 pub(super) const ENCODING: i32 = 7;
 pub(super) const QUALITY: i32 = -26; // Tight quality level 6.
@@ -14,6 +15,8 @@ pub(super) struct Tight {
     wire: Vec<u8>,
     filtered: Vec<u8>,
     pixels: Vec<u8>,
+    /// Time spent decoding (after each rectangle's bytes were read) since [`Tight::take_time`].
+    time: Duration,
 }
 
 fn compact(reader: &mut impl Read) -> Result<usize> {
@@ -35,6 +38,11 @@ fn color(rgb: &[u8]) -> [u8; 4] {
 }
 
 impl Tight {
+    /// Decoding time since the last call, for the stats meter (as [`super::Zrle::take_time`]).
+    pub(super) fn take_time(&mut self) -> Duration {
+        std::mem::take(&mut self.time)
+    }
+
     pub(super) fn read(&mut self, reader: &mut impl Read, w: u32, h: u32) -> Result<&[u8]> {
         ensure!(
             w > 0 && h > 0 && w <= 2048 && u64::from(w) * u64::from(h) <= 16 << 20,
@@ -50,10 +58,12 @@ impl Tight {
         }
         let mode = control >> 4;
         self.pixels.clear();
+        let decoding;
         match mode {
             8 => {
                 let mut rgb = [0; 3];
                 reader.read_exact(&mut rgb)?;
+                decoding = Instant::now();
                 self.pixels.resize(count * 4, 0);
                 for pixel in self.pixels.chunks_exact_mut(4) {
                     pixel.copy_from_slice(&color(&rgb));
@@ -63,6 +73,7 @@ impl Tight {
                 let len = compact(reader)?;
                 grow_scratch(&mut self.wire, len);
                 reader.read_exact(&mut self.wire[..len])?;
+                decoding = Instant::now();
                 let jpeg = JpegDecoder::new(Cursor::new(&self.wire[..len]))?;
                 ensure!(
                     jpeg.dimensions() == (w, h),
@@ -96,10 +107,12 @@ impl Tight {
                 let data = &mut self.filtered[..len];
                 if len < 12 {
                     reader.read_exact(data)?;
+                    decoding = Instant::now();
                 } else {
                     let compressed = compact(reader)?;
                     grow_scratch(&mut self.wire, compressed);
                     reader.read_exact(&mut self.wire[..compressed])?;
+                    decoding = Instant::now();
                     let stream = self.streams[usize::from(mode & 3)]
                         .get_or_insert_with(|| flate2::Decompress::new(true));
                     let (before_in, before_out) = (stream.total_in(), stream.total_out());
@@ -152,6 +165,7 @@ impl Tight {
             }
             _ => bail!("unsupported Tight compression {mode}"),
         }
+        self.time += decoding.elapsed();
         Ok(&self.pixels)
     }
 }

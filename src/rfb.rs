@@ -898,7 +898,7 @@ fn read_loop(
                 for _ in 0..rects {
                     read_rect(stream, fb, &mut wire, &mut zrle, tight.as_mut(), trace, offer_continuous)?;
                 }
-                meter.busy(zrle.take_time());
+                meter.busy(zrle.take_time() + tight.as_mut().map_or(Duration::ZERO, |t| t.take_time()));
                 meter.picture();
                 meter.publish(fb, Decoder::Zrle);
                 let (w, h) = {
