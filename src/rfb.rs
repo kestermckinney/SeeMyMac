@@ -81,6 +81,10 @@ pub struct Framebuffer {
     /// Signalled after each complete update, so the UI draws it at once instead
     /// of on its next periodic check.
     pub wake: Option<async_channel::Sender<()>>,
+    /// A VNC update spans several writes to the shared pixels. A paced desktop
+    /// handoff must wait until the entire update has landed.
+    #[cfg(feature = "desktop")]
+    pub(crate) update_in_progress: bool,
     /// Pixel damage recorded by VNC and RDP. `None` disables tracking.
     pub dirty: Option<Vec<Screen>>,
     /// Version before the first tracked write and version after the latest tracked write.
@@ -200,6 +204,11 @@ pub struct RemoteDisplay {
 }
 
 impl Framebuffer {
+    fn begin_update(&mut self) {
+        #[cfg(feature = "desktop")]
+        { self.update_in_progress = true; }
+    }
+
     pub(crate) fn record_decoded(&mut self, processing: Option<Duration>) {
         if let Some(timing) = self.timing.as_mut() {
             self.published = Some(Instant::now());
@@ -822,6 +831,12 @@ fn read_loop(
                 meter.publish(fb, Decoder::Zrle);
                 let (w, h) = {
                     let f = fb.lock().unwrap();
+                    #[cfg(feature = "desktop")]
+                    let f = {
+                        let mut f = f;
+                        f.update_in_progress = false;
+                        f
+                    };
                     f.wake();
                     (f.width, f.height)
                 };
@@ -924,6 +939,7 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle, 
         ENC_DESKTOP_SIZE => {
             check_size(w, h)?;
             let mut f = fb.lock().unwrap();
+            f.begin_update();
             f.resize(w, h);
             f.screens.clear();
         }
@@ -946,6 +962,7 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle, 
                 if y == 0 {
                     check_size(w, h)?;
                     let mut f = fb.lock().unwrap();
+                    f.begin_update();
                     if f.width != w || f.height != h {
                         f.resize(w, h);
                     }
@@ -962,13 +979,12 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle, 
 }
 
 fn write_rect(fb: &Mutex<Framebuffer>, trace: bool, bytes: usize, write: impl FnOnce(&mut Framebuffer) -> Result<()>) -> Result<()> {
-    if !trace {
-        return write(&mut fb.lock().unwrap());
-    }
-    let requested = Instant::now();
+    let requested = trace.then(Instant::now);
     let mut frame = fb.lock().unwrap();
-    let acquired = Instant::now();
+    let acquired = trace.then(Instant::now);
+    frame.begin_update();
     write(&mut frame)?;
+    let (Some(requested), Some(acquired)) = (requested, acquired) else { return Ok(()) };
     if let Some(timing) = frame.timing.as_mut() {
         timing.copied(bytes, acquired.duration_since(requested), acquired.elapsed());
         if bytes > 0 {
@@ -1378,6 +1394,7 @@ mod tests {
     #[test]
     fn end_to_end_none_auth_raw_copyrect_and_input() {
         let (ready, tracking_enabled) = std::sync::mpsc::channel();
+        let (next_rect, resume) = std::sync::mpsc::channel();
         let (port, srv) = fake_server(vec![1], |_| true, move |s| {
             drain_client_setup(s);
             tracking_enabled.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1385,6 +1402,9 @@ mod tests {
             let mut m = vec![0, 0, 0, 2];
             m.extend(rect_header(0, 0, 2, 1, ENC_RAW));
             m.extend([0, 0, 255, 0, 0, 0, 255, 0]); // BGRX red, red
+            s.write_all(&m).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            m.clear();
             m.extend(rect_header(4, 2, 2, 1, ENC_COPYRECT));
             m.extend(0u16.to_be_bytes());
             m.extend(0u16.to_be_bytes());
@@ -1421,13 +1441,32 @@ mod tests {
             frame.version
         };
         ready.send(()).unwrap();
-        // Wait for both rectangles to land.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let f = h.fb.lock().unwrap();
+                if f.version > base {
+                    assert_eq!(f.version, base + 1);
+                    #[cfg(feature = "desktop")]
+                    assert!(f.update_in_progress);
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "first rectangle never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        next_rect.send(()).unwrap();
+        // Wait for both rectangles to land and for the decoder to publish them.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             {
                 let f = h.fb.lock().unwrap();
                 let px = |x: usize, y: usize| f.bgra[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4].to_vec();
-                if f.version >= base + 2 {
+                #[cfg(feature = "desktop")]
+                let complete = !f.update_in_progress;
+                #[cfg(not(feature = "desktop"))]
+                let complete = true;
+                if f.version >= base + 2 && complete {
                     assert_eq!(f.dirty_since(base), Some([
                         Screen { x: 0, y: 0, w: 2, h: 1 },
                         Screen { x: 4, y: 2, w: 2, h: 1 },

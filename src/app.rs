@@ -242,6 +242,8 @@ pub struct App {
     pub update_checker: fn() -> crate::update::CheckResult,
     /// Connection threads signal this when a new picture is ready.
     wake: async_channel::Sender<()>,
+    pub(crate) pace_presentation: bool,
+    frame_pending: bool,
     pub hp_result: Option<String>,
     /// Window-chrome actions taken (also lets tests observe them; the test platform
     /// ignores quit and window moves).
@@ -401,6 +403,8 @@ impl App {
             launch_start: None,
             launch_frame_scheduled: false,
             wake,
+            pace_presentation: std::env::var_os("SEEMYMAC_PRESENTATION_PACING").as_deref() == Some(std::ffi::OsStr::new("1")),
+            frame_pending: false,
             store,
             settings,
             settings_tab: SettingsTab::General,
@@ -762,29 +766,36 @@ impl App {
     }
 
     pub(crate) fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Command went down and SeeMyMac lost the focus (Cmd+Tab on a Mac): its release, if it
-        // arrives at all, is not a tap meant for the remote.
-        if self.lone_super && cx.active_window().is_none() {
-            self.lone_super = false;
-        }
-        self.sync_clipboard(window, cx);
-        self.periodic_update_check(cx);
-        if self.poll_update(window, cx) {
-            cx.notify();
-        }
-        if self.discover.as_mut().map_or(false, |d| d.poll()) {
-            cx.notify();
-        }
-        // Zoomed in with the pointer against a window edge: keep scrolling that way.
-        if self.edge != (0.0, 0.0) && self.st.view == View::Idle {
-            const SPEED: f32 = 18.0; // pixels per tick (about 33 ms)
-            if let Some((mon, area)) = self.last_target {
-                if self.pan_by_at(mon, area, self.edge.0 * SPEED, self.edge.1 * SPEED) {
-                    cx.notify();
+        self.poll_sessions(window, cx, false);
+    }
+
+    fn poll_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>, at_refresh: bool) {
+        if !at_refresh {
+            // Command went down and SeeMyMac lost the focus (Cmd+Tab on a Mac): its release, if it
+            // arrives at all, is not a tap meant for the remote.
+            if self.lone_super && cx.active_window().is_none() {
+                self.lone_super = false;
+            }
+            self.sync_clipboard(window, cx);
+            self.periodic_update_check(cx);
+            if self.poll_update(window, cx) {
+                cx.notify();
+            }
+            if self.discover.as_mut().map_or(false, |d| d.poll()) {
+                cx.notify();
+            }
+            // Zoomed in with the pointer against a window edge: keep scrolling that way.
+            if self.edge != (0.0, 0.0) && self.st.view == View::Idle {
+                const SPEED: f32 = 18.0; // pixels per tick (about 33 ms)
+                if let Some((mon, area)) = self.last_target {
+                    if self.pan_by_at(mon, area, self.edge.0 * SPEED, self.edge.1 * SPEED) {
+                        cx.notify();
+                    }
                 }
             }
+            (self.local_display_ids, self.local_displays) = local_displays(cx).into_iter().unzip();
         }
-        (self.local_display_ids, self.local_displays) = local_displays(cx).into_iter().unzip();
+        let mut needs_frame = false;
         let mut changed = false;
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         let mut prompt: Option<(String, String)> = None;
@@ -794,97 +805,103 @@ impl App {
             let conn = self.store.get(&id).cloned();
             let Some(s) = self.sessions.get_mut(&id) else { continue };
 
-            // Network events.
-            let mut events = vec![];
-            if let Some(h) = &s.handle {
-                while let Ok(e) = h.events.try_recv() {
-                    events.push(e);
-                }
+            if at_refresh && !active {
+                continue;
             }
-            for e in events {
-                changed = true;
-                match e {
-                    Event::Stage(t) => s.stage = t,
-                    Event::Connected { width, height, .. } => {
-                        s.status = Status::Connected;
-                        s.attempts = 0;
-                        s.ever_connected = true;
-                        s.size = (width, height);
-                        // A 5K/6K screen decodes slowly in software (input feels laggy):
-                        // offer the virtual display once, for after logging in.
-                        let halved = s.handle.as_ref().map_or(false, |h| h.fb.lock().unwrap().halved);
-                        if halved && !s.virtual_offered {
-                            s.virtual_offered = true;
-                            s.big_screen = true;
-                            s.virtual_pending = Some(s.virtual_size);
+            if !at_refresh {
+                // Network events.
+                let mut events = vec![];
+                if let Some(h) = &s.handle {
+                    while let Ok(e) = h.events.try_recv() {
+                        events.push(e);
+                    }
+                }
+                for e in events {
+                    changed = true;
+                    match e {
+                        Event::Stage(t) => s.stage = t,
+                        Event::Connected { width, height, .. } => {
+                            s.status = Status::Connected;
+                            s.attempts = 0;
+                            s.ever_connected = true;
+                            s.size = (width, height);
+                            // A 5K/6K screen decodes slowly in software (input feels laggy):
+                            // offer the virtual display once, for after logging in.
+                            let halved = s.handle.as_ref().map_or(false, |h| h.fb.lock().unwrap().halved);
+                            if halved && !s.virtual_offered {
+                                s.virtual_offered = true;
+                                s.big_screen = true;
+                                s.virtual_pending = Some(s.virtual_size);
+                            }
                         }
-                    }
-                    Event::ServerClipboard(text) => {
-                        if conn.as_ref().map_or(true, |c| c.local.clipboard) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            s.clip_synced = Some(text);
+                        Event::ServerClipboard(text) => {
+                            if conn.as_ref().map_or(true, |c| c.local.clipboard) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                s.clip_synced = Some(text);
+                            }
                         }
-                    }
-                    Event::ServerFiles(paths) => {
-                        // Not while a copy is running: its notice is more useful.
-                        if !s.file_note.as_ref().map_or(false, |n| n.until.is_none()) {
-                            let first = paths[0].rsplit('/').next().unwrap_or(&paths[0]).to_string();
-                            let text = if paths.len() == 1 { format!("Copied on the Mac: {first}") } else { format!("Copied on the Mac: {first} and {} more", paths.len() - 1) };
-                            s.file_note = Some(FileNote { text, error: false, until: Some(Instant::now() + Duration::from_secs(20)), reveal: None, fetch: paths.clone() });
+                        Event::ServerFiles(paths) => {
+                            // Not while a copy is running: its notice is more useful.
+                            if !s.file_note.as_ref().map_or(false, |n| n.until.is_none()) {
+                                let first = paths[0].rsplit('/').next().unwrap_or(&paths[0]).to_string();
+                                let text = if paths.len() == 1 { format!("Copied on the Mac: {first}") } else { format!("Copied on the Mac: {first} and {} more", paths.len() - 1) };
+                                s.file_note = Some(FileNote { text, error: false, until: Some(Instant::now() + Duration::from_secs(20)), reveal: None, fetch: paths.clone() });
+                            }
+                            s.mac_files = paths;
                         }
-                        s.mac_files = paths;
-                    }
-                    Event::FileCopy(p) => {
-                        use crate::hp::filecopy::Progress;
-                        let fade = |secs| Some(Instant::now() + Duration::from_secs(secs));
-                        s.file_note = Some(match p {
-                            Progress::Receiving { name, got, total } if total > 0 => FileNote { text: format!("Receiving {name}… {}%", got.min(total) * 100 / total), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Receiving { name, .. } => FileNote { text: format!("Receiving {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Received { saved } => FileNote { text: format!("Saved to {}", saved.display()), error: false, until: fade(15), reveal: Some(saved), fetch: vec![] },
-                            Progress::Sending { name, sent, total } if total > 0 => FileNote { text: format!("Sending {name}… {}%", (sent.min(total) * 100 / total)), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Sending { name, .. } => FileNote { text: format!("Sending {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Done { name } => FileNote { text: format!("Copied {name} to the Mac’s Desktop"), error: false, until: fade(4), reveal: None, fetch: vec![] },
-                            Progress::Failed { name, reason } => FileNote { text: format!("Could not copy {name}. {reason}"), error: true, until: fade(10), reveal: None, fetch: vec![] },
-                        });
-                    }
-                    Event::SessionEnded(reason) => {
-                        s.handle = None;
-                        s.retry_at = None;
-                        s.status = Status::Failed(reason);
-                    }
-                    Event::Disconnected(reason) => {
-                        s.handle = None;
-                        let reason = reason.unwrap_or_else(|| "The remote computer closed the connection.".into());
-                        if rfb::wants_login(&reason) {
-                            s.status = Status::Failed(reason.clone());
-                            prompt = Some((id.clone(), reason));
-                        } else if s.ever_connected && conn.as_ref().map_or(false, |c| c.reconnect) && s.attempts < self.settings.max_reconnects {
-                            s.attempts += 1;
-                            s.status = Status::Reconnecting;
-                            s.retry_at = Some(Instant::now() + Duration::from_secs(2 * s.attempts as u64));
-                        } else {
+                        Event::FileCopy(p) => {
+                            use crate::hp::filecopy::Progress;
+                            let fade = |secs| Some(Instant::now() + Duration::from_secs(secs));
+                            s.file_note = Some(match p {
+                                Progress::Receiving { name, got, total } if total > 0 => FileNote { text: format!("Receiving {name}… {}%", got.min(total) * 100 / total), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Receiving { name, .. } => FileNote { text: format!("Receiving {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Received { saved } => FileNote { text: format!("Saved to {}", saved.display()), error: false, until: fade(15), reveal: Some(saved), fetch: vec![] },
+                                Progress::Sending { name, sent, total } if total > 0 => FileNote { text: format!("Sending {name}… {}%", (sent.min(total) * 100 / total)), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Sending { name, .. } => FileNote { text: format!("Sending {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Done { name } => FileNote { text: format!("Copied {name} to the Mac’s Desktop"), error: false, until: fade(4), reveal: None, fetch: vec![] },
+                                Progress::Failed { name, reason } => FileNote { text: format!("Could not copy {name}. {reason}"), error: true, until: fade(10), reveal: None, fetch: vec![] },
+                            });
+                        }
+                        Event::SessionEnded(reason) => {
+                            s.handle = None;
+                            s.retry_at = None;
                             s.status = Status::Failed(reason);
                         }
+                        Event::Disconnected(reason) => {
+                            s.handle = None;
+                            let reason = reason.unwrap_or_else(|| "The remote computer closed the connection.".into());
+                            if rfb::wants_login(&reason) {
+                                s.status = Status::Failed(reason.clone());
+                                prompt = Some((id.clone(), reason));
+                            } else if s.ever_connected && conn.as_ref().map_or(false, |c| c.reconnect) && s.attempts < self.settings.max_reconnects {
+                                s.attempts += 1;
+                                s.status = Status::Reconnecting;
+                                s.retry_at = Some(Instant::now() + Duration::from_secs(2 * s.attempts as u64));
+                            } else {
+                                s.status = Status::Failed(reason);
+                            }
+                        }
                     }
                 }
-            }
 
-            if s.file_note.as_ref().map_or(false, |n| n.until.map_or(false, |t| Instant::now() >= t)) {
-                s.file_note = None;
-                changed = true;
-            }
-
-            if matches!(s.status, Status::Connecting | Status::Reconnecting) || (s.status == Status::Connected && s.tiles.is_empty()) {
-                if s.started.elapsed().as_millis() % 1000 < 40 {
-                    changed = true; // keeps the elapsed-seconds counter moving
+                if s.file_note.as_ref().map_or(false, |n| n.until.map_or(false, |t| Instant::now() >= t)) {
+                    s.file_note = None;
+                    changed = true;
                 }
-            }
 
-            // Scheduled reconnect.
-            if s.retry_at.map_or(false, |t| Instant::now() >= t) {
-                self.start_connect(&id, cx);
-                changed = true;
-                continue;
+                if matches!(s.status, Status::Connecting | Status::Reconnecting) || (s.status == Status::Connected && s.tiles.is_empty()) {
+                    if s.started.elapsed().as_millis() % 1000 < 40 {
+                        changed = true; // keeps the elapsed-seconds counter moving
+                    }
+                }
+
+                // Scheduled reconnect.
+                if s.retry_at.map_or(false, |t| Instant::now() >= t) {
+                    self.start_connect(&id, cx);
+                    changed = true;
+                    continue;
+                }
+
             }
 
             // Refresh images from the framebuffer.
@@ -894,7 +911,7 @@ impl App {
                 continue;
             }
             // RDP "match window": the remote desktop follows the window's size.
-            if active && conn.as_ref().map_or(false, |c| c.proto == Proto::Rdp && c.resolution == model::Resolution::MatchWindow && !c.span_monitors) {
+            if !at_refresh && active && conn.as_ref().map_or(false, |c| c.proto == Proto::Rdp && c.resolution == model::Resolution::MatchWindow && !c.span_monitors) {
                 let a = self.area.get();
                 let (aw, ah) = (f32::from(a.size.width) as u32 & !1, f32::from(a.size.height) as u32 & !1);
                 if aw >= 640 && ah >= 360 && (aw, ah) != s.virtual_size {
@@ -902,10 +919,14 @@ impl App {
                     h.send(Input::UseVirtualDisplay { width: aw, height: ah });
                 }
             }
+            let paced = self.pace_presentation && active;
             let due = active || s.last_build.elapsed() > Duration::from_secs(1);
             let layout = conn.as_ref().map_or(vec![], |c| c.display_layout.clone());
-            let (version, monitors, displays) = {
+            let (version, monitors, displays, whole_frames) = {
                 let mut f = h.fb.lock().unwrap();
+                if paced && f.update_in_progress {
+                    continue;
+                }
                 // Plain VNC to a Mac: no monitor list, so use the layout learnt over HP
                 // when it tiles exactly this desktop.
                 if f.displays.is_empty() && f.screens.is_empty() {
@@ -924,7 +945,7 @@ impl App {
                 } else {
                     1 + (s.on_virtual && h.fb2.as_ref().map_or(false, |f2| f2.lock().unwrap().version > 0)) as u32
                 };
-                (f.version, n, f.displays.clone())
+                (f.version, n, f.displays.clone(), f.whole_frames)
             };
             // Remember the Mac's physical display layout for plain VNC sessions.
             if !s.on_virtual && displays.len() > 1 {
@@ -973,19 +994,33 @@ impl App {
             };
             let eligible = if let [tile] = s.tiles.as_slice() { tiled_at(tile.size) } else { false };
             let mut retired = vec![];
-            if !displays.is_empty() || h.fb2.is_some() || version > 0 && h.fb.lock().unwrap().whole_frames {
+            let whole_picture = !displays.is_empty() || h.fb2.is_some() || (version > 0 && whole_frames);
+            let picture_changed = version != s.seen_version || s.seen_mon != Some(eff_mon)
+                || s.tiles.is_empty() || eligible != s.tile_eligible;
+            if paced && !at_refresh {
+                let secondary_changed = h.fb2.as_ref().is_some_and(|fb| fb.lock().unwrap().version != s.seen_stream2);
+                let primary_changed = if whole_picture {
+                    version != s.seen_version || s.seen_mon != Some(eff_mon)
+                } else {
+                    picture_changed
+                };
+                needs_frame |= primary_changed || secondary_changed;
+            } else if whole_picture {
                 // The handle is lent out so the refresh can update the session too.
                 if let Some(h) = s.handle.take() {
                     changed |= hp_refresh(s, &h, due, eff_mon, self.last_input, &mut retired);
                     s.remote_mods = [false; 4];
                     s.handle = Some(h);
                 }
-            } else if due && (version != s.seen_version || s.seen_mon != Some(eff_mon)
-                || s.tiles.is_empty() || eligible != s.tile_eligible) {
+            } else if due && picture_changed {
                 let t0 = Instant::now();
                 let trace = crate::session_timing::enabled();
                 let (staged, size, origins, copied_version, arrived, bytes, tiled) = {
                     let mut f = h.fb.lock().unwrap();
+                    // A new VNC update may have started after the metadata read.
+                    if paced && f.update_in_progress {
+                        continue;
+                    }
                     let acquired = trace.then(Instant::now);
                     let n = f.screens.len();
                     let rects: SmallVec<[(usize, rfb::Screen); 2]> = match (eff_mon, n) {
@@ -1064,6 +1099,16 @@ impl App {
             for image in retired {
                 cx.drop_image(image, Some(window));
             }
+        }
+        if needs_frame && !self.frame_pending {
+            self.frame_pending = true;
+            let app = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| {
+                let _ = app.update(cx, |app, cx| {
+                    app.frame_pending = false;
+                    app.poll_sessions(window, cx, true);
+                });
+            });
         }
         if layout_learnt {
             self.persist();

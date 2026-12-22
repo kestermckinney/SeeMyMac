@@ -445,6 +445,91 @@ fn desktop_grid_updates_only_one_image_and_releases_it_on_reconnect(cx: &mut Tes
 }
 
 #[gpui::test]
+fn paced_presentations_coalesce_completed_updates_and_flush_the_last_picture(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for hz in [60, 120] {
+        for paced in [false, true] {
+            let (port, input) = fake_mac(24, 20, false);
+            let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+            view.update(cx, |app, _| {
+                app.settings.check_updates = false;
+                app.pace_presentation = paced;
+            });
+            open_and_login(cx, &view, "c1");
+            tick_until(cx, &view, "initial red frame", |app| app.sessions["c1"].tiles.first()
+                .is_some_and(|tile| tile.image.full().as_bytes(0).unwrap()[2] == 255));
+            draw(cx);
+
+            let frame = view.read_with(cx, |app, _| app.sessions["c1"].handle.as_ref().unwrap().fb.clone());
+            let image = |cx: &mut VisualTestContext| view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.full());
+            let poll = |cx: &mut VisualTestContext| cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+            let refresh = |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
+            let mut handoffs = 0;
+            let mut last_image = image(cx).id;
+            // A 240 Hz producer with four or two completed updates per simulated display slot.
+            let per_slot = 240 / hz;
+            for n in 1..=24usize {
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.bgra[n * 4] = n as u8;
+                    f.mark(crate::rfb::Screen { x: (n % 24) as u32, y: (n / 24) as u32, w: 1, h: 1 });
+                }
+                poll(cx);
+                if paced {
+                    assert_eq!(image(cx).id, last_image);
+                }
+                if n % per_slot == 0 {
+                    assert_eq!(refresh(cx), usize::from(paced));
+                }
+                let id = image(cx).id;
+                handoffs += usize::from(last_image != id);
+                last_image = id;
+            }
+            assert_eq!(handoffs, if paced { 24 / per_slot } else { 24 });
+            assert_eq!(image(cx).as_bytes(0).unwrap(), frame.lock().unwrap().bgra);
+
+            if paced {
+                // A refresh is already queued. Simulate a multipart update and a slow
+                // renderer by withholding its callback while the user presses a button.
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.bgra[0] = 77;
+                    f.mark(crate::rfb::Screen { x: 0, y: 0, w: 1, h: 1 });
+                }
+                poll(cx);
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.update_in_progress = true;
+                    f.bgra[4] = 111;
+                    f.mark(crate::rfb::Screen { x: 1, y: 0, w: 1, h: 1 });
+                }
+                view.update(cx, |app, _| app.pointer(gpui::point(gpui::px(30.), gpui::px(50.)), Some(1), Some(true)));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let received = input.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                    if received.windows(2).any(|bytes| bytes == [5, 1]) { break; }
+                }
+                assert_eq!(refresh(cx), 1);
+                assert_eq!(image(cx).id, last_image, "incomplete update reached the UI");
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.bgra[8] = 223;
+                    f.mark(crate::rfb::Screen { x: 2, y: 0, w: 1, h: 1 });
+                    f.update_in_progress = false;
+                    f.wake();
+                }
+                cx.run_until_parked();
+                assert_eq!(refresh(cx), 1, "the final decoder wake must arm a refresh");
+                assert_eq!(image(cx).as_bytes(0).unwrap(), frame.lock().unwrap().bgra);
+                assert_eq!(refresh(cx), 0, "a stalled network must not leave a callback spinning");
+            }
+            println!("{hz} Hz paced={paced}: 24 completed updates, {handoffs} image handoffs");
+            cx.update(|window, cx| view.update(cx, |app, cx| app.close_session("c1", window, cx)));
+        }
+    }
+}
+
+#[gpui::test]
 fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (port, _input) = fake_mac(24, 20, false);
@@ -480,6 +565,9 @@ fn tick_until(cx: &mut VisualTestContext, view: &gpui::Entity<App>, what: &str, 
     let end = Instant::now() + Duration::from_secs(5);
     loop {
         cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        if view.read_with(cx, |app, _| app.pace_presentation) {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
         if view.read_with(cx, |a, _| ok(a)) {
             return;
         }
@@ -1254,6 +1342,7 @@ fn apple_hp_two_virtual_displays_are_live_monitors(cx: &mut TestAppContext) {
     c.virtual_displays = 2;
     store.upsert(c);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
+    view.update(cx, |app, _| app.pace_presentation = true);
     open_and_login(cx, &view, "hp2");
     tick_until(cx, &view, "HP picture", |a| a.sessions["hp2"].status == Status::Connected && !a.sessions["hp2"].tiles.is_empty());
     view.update(cx, |a, _| a.st.pinned = true);
