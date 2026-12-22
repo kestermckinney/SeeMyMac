@@ -1053,6 +1053,12 @@ fn resize_rfb(frame: &mut Framebuffer, w: u32, h: u32, preserve: bool) {
     }
 }
 
+/// One rectangle of a session that did not negotiate Tight (the CPU benchmark in arch_bench.rs).
+#[cfg(test)]
+pub(crate) fn read_plain_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8>, zrle: &mut Zrle) -> Result<()> {
+    read_rect(r, fb, wire, zrle, None, false, false)
+}
+
 fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8>, zrle: &mut Zrle, tight: Option<&mut tight::Tight>, trace: bool, preserve_on_resize: bool) -> Result<()> {
     let x = rd_u16(r)? as u32;
     let y = rd_u16(r)? as u32;

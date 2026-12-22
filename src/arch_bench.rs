@@ -7,7 +7,37 @@
 //!
 //! Each line reports `bench <name> median_us=<..> p95_us=<..> samples=<..>` for one workload.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Counts allocations and reallocations on threads that ask (the benchmark thread, while timing),
+/// for V1's allocation comparison. Everything else passes straight through.
+struct Counting;
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+thread_local!(static COUNTING: Cell<bool> = const { Cell::new(false) });
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
 
 const SAMPLES: usize = 30;
 const WARMUP: usize = 3;
@@ -24,6 +54,8 @@ fn time(name: &str, mut run: impl FnMut()) {
     for _ in 0..WARMUP {
         run();
     }
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    COUNTING.with(|c| c.set(true));
     let times = (0..SAMPLES)
         .map(|_| {
             let t = Instant::now();
@@ -31,7 +63,9 @@ fn time(name: &str, mut run: impl FnMut()) {
             t.elapsed()
         })
         .collect();
+    COUNTING.with(|c| c.set(false));
     report(name, times);
+    println!("alloc {name} allocations={} samples={SAMPLES}", ALLOCATIONS.load(Ordering::Relaxed) - before);
 }
 
 /// Deterministic, varied bytes (a simple LCG), so no workload is all zeros.
@@ -150,6 +184,41 @@ fn arch_benchmark() {
         let px = zrle.decode(next.next().unwrap(), 1920, 1080).unwrap();
         assert_eq!(px.len(), 1920 * 1080 * 4);
     });
+
+    // V1: Raw and ZRLE rectangles through the VNC reader into a framebuffer, as received.
+    for (label, rw, rh) in [("1080p", 1920u16, 1080u16), ("4k", 3840, 2160)] {
+        let fb = std::sync::Arc::new(std::sync::Mutex::new(crate::rfb::Framebuffer::default()));
+        fb.lock().unwrap().resize(u32::from(rw), u32::from(rh));
+        let header = |enc: i32| {
+            let mut m = vec![0, 0, 0, 0];
+            m.extend(rw.to_be_bytes());
+            m.extend(rh.to_be_bytes());
+            m.extend(enc.to_be_bytes());
+            m
+        };
+        let mut raw_msg = header(0);
+        raw_msg.extend(pattern(usize::from(rw) * usize::from(rh) * 4, 9));
+        let (mut wire, mut zrle) = (Vec::new(), crate::rfb::Zrle::new());
+        time(&format!("vnc_raw_{label}"), || {
+            crate::rfb::read_plain_rect(&mut std::io::Cursor::new(&raw_msg), &fb, &mut wire, &mut zrle).unwrap();
+        });
+        let raw = zrle_rect(u32::from(rw), u32::from(rh));
+        let mut comp = flate2::Compress::new(flate2::Compression::fast(), true);
+        let messages: Vec<Vec<u8>> = (0..WARMUP + SAMPLES)
+            .map(|_| {
+                let chunk = zlib_chunk(&mut comp, &raw);
+                let mut m = header(16);
+                m.extend((chunk.len() as u32).to_be_bytes());
+                m.extend(chunk);
+                m
+            })
+            .collect();
+        let mut next = messages.iter();
+        let mut zrle = crate::rfb::Zrle::new();
+        time(&format!("vnc_zrle_{label}"), || {
+            crate::rfb::read_plain_rect(&mut std::io::Cursor::new(next.next().unwrap()), &fb, &mut wire, &mut zrle).unwrap();
+        });
+    }
 
     // RDP publication: copy a 1080p desktop with alpha normalisation.
     let src = pattern(w * h * 4, 6);
