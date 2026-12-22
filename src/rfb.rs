@@ -5,6 +5,8 @@
 //! Diffie-Hellman (30). Supported encodings: ZRLE, Raw, CopyRect, DesktopSize and
 //! ExtendedDesktopSize (used to discover multiple monitors).
 
+mod tight;
+
 use crate::hp::{clipboard, filecopy};
 use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
 use anyhow::{anyhow, bail, Result};
@@ -21,8 +23,17 @@ const ENC_COPYRECT: i32 = 1;
 const ENC_ZRLE: i32 = 16;
 const ENC_DESKTOP_SIZE: i32 = -223;
 const ENC_EXT_DESKTOP_SIZE: i32 = -308;
+const ENC_CONTINUOUS_UPDATES: i32 = -313;
+const ENC_FENCE: i32 = -312;
+const MSG_FENCE: u8 = 248;
+const FENCE_REQUEST: u32 = 1 << 31;
+const FENCE_BLOCKS: u32 = 3; // BlockBefore and BlockAfter
+const MSG_CONTINUOUS_UPDATES: u8 = 150;
 /// Refuse absurd framebuffers from a misbehaving server (~64k x 64k pixels).
 const MAX_PIXELS: u64 = 1 << 28;
+/// Keep enough of each scratch buffer for common 4K updates. Larger rectangles
+/// still work within their protocol limits, but their buffers are released.
+const MAX_RETAINED_SCRATCH: usize = 32 << 20;
 
 /// Marks a disconnect reason meaning the server turned the user name or password down (or needs
 /// one). Every transport (VNC, Apple High Performance, RDP) uses it so the app offers the sign-in
@@ -63,8 +74,9 @@ pub struct Framebuffer {
     /// Size of the coordinate space input is sent in, when it differs from the
     /// framebuffer (Apple High Performance scales the desktop). (0, 0) = same.
     pub logical: (u32, u32),
-    /// When the current picture arrived (Apple High Performance), for latency logs.
+    /// When the current decoded picture was published, for latency diagnostics.
     pub published: Option<Instant>,
+    pub timing: Option<Box<crate::session_timing::FrameTiming>>,
     /// Apple High Performance: the Mac's screen is 5K or larger, so the picture was
     /// halved for display (and decoding it is expensive).
     pub halved: bool,
@@ -80,11 +92,14 @@ pub struct Framebuffer {
     /// Signalled after each complete update, so the UI draws it at once instead
     /// of on its next periodic check.
     pub wake: Option<async_channel::Sender<()>>,
-    /// Areas changed since the UI last took them with [`Framebuffer::take_dirty`], for a UI
-    /// that uploads only those (the iPhone app sets it to `Some`). `None`: not kept. Only the
-    /// VNC decoder records them; a UI must treat a new `version` with nothing recorded as a
-    /// change to the whole picture.
+    /// A VNC update spans several writes to the shared pixels. A paced desktop
+    /// handoff must wait until the entire update has landed.
+    #[cfg(feature = "desktop")]
+    pub(crate) update_in_progress: bool,
+    /// Pixel damage recorded by VNC and RDP. `None` disables tracking.
     pub dirty: Option<Vec<Screen>>,
+    /// Version before the first tracked write and version after the latest tracked write.
+    pub(crate) dirty_versions: Option<(u64, u64)>,
     /// Apple High Performance on iOS: the picture decoded on the GPU (VideoToolbox), in
     /// place of `bgra`, which stays empty.
     pub hardware: Option<crate::hp::decode::HardwareFrame>,
@@ -200,7 +215,28 @@ pub struct RemoteDisplay {
 }
 
 impl Framebuffer {
+    fn begin_update(&mut self) {
+        #[cfg(feature = "desktop")]
+        { self.update_in_progress = true; }
+    }
+
+    pub(crate) fn record_decoded(&mut self, processing: Option<Duration>) {
+        if let Some(timing) = self.timing.as_mut() {
+            self.published = Some(Instant::now());
+            timing.decoded(processing);
+        }
+    }
+
+    pub fn timing_decode_ms(&self) -> Option<f32> {
+        self.stats.at.filter(|t| t.elapsed() < Duration::from_millis(2500))
+            .filter(|_| self.stats.pictures_per_sec > 0.0)
+            .map(|_| self.stats.decode_ms)
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
+        if self.timing.is_some() {
+            self.published = None;
+        }
         self.width = w;
         self.height = h;
         self.bgra = vec![0; (w as usize) * (h as usize) * 4];
@@ -208,31 +244,58 @@ impl Framebuffer {
         for px in self.bgra.chunks_exact_mut(4) {
             px[3] = 255;
         }
+        self.clear_dirty();
+        self.mark(Screen { x: 0, y: 0, w, h });
+    }
+
+    /// Publish a pixel change and record its area when tracking is enabled.
+    pub(crate) fn mark(&mut self, r: Screen) {
+        self.mark_regions([r]);
+    }
+
+    pub(crate) fn mark_regions(&mut self, regions: impl IntoIterator<Item = Screen>) {
+        let previous = self.version;
         self.version += 1;
-        if let Some(d) = &mut self.dirty {
-            d.clear();
-            d.push(Screen { x: 0, y: 0, w, h });
+        let Some(d) = &mut self.dirty else { return };
+        let base = match self.dirty_versions {
+            Some((base, latest)) if latest == previous => base,
+            _ => previous,
+        };
+        self.dirty_versions = Some((base, self.version));
+        for region in regions {
+            if d.len() < MAX_DIRTY {
+                d.push(region);
+            } else {
+                let all = d.drain(..).fold(region, |a, b| {
+                    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                    Screen { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+                });
+                d.push(all);
+            }
         }
     }
 
-    /// Record a changed area, when changes are kept.
-    pub(crate) fn mark(&mut self, r: Screen) {
-        let Some(d) = &mut self.dirty else { return };
-        if d.len() < MAX_DIRTY {
-            d.push(r);
-            return;
+    /// Damage is complete only if every version since the consumer's snapshot was tracked.
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn dirty_since(&self, version: u64) -> Option<&[Screen]> {
+        if self.dirty_versions == Some((version, self.version)) {
+            self.dirty.as_deref().filter(|rects| !rects.is_empty())
+        } else {
+            None
         }
-        let union = |a: Screen, b: Screen| {
-            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-            Screen { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
-        };
-        let all = d.drain(..).fold(r, union);
-        d.push(all);
+    }
+
+    pub(crate) fn clear_dirty(&mut self) {
+        self.dirty_versions = None;
+        if let Some(dirty) = &mut self.dirty {
+            dirty.clear();
+        }
     }
 
     /// The areas changed since the last call (empty when none were recorded or changes
     /// are not kept).
     pub fn take_dirty(&mut self) -> Vec<Screen> {
+        self.dirty_versions = None;
         self.dirty.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
@@ -278,7 +341,6 @@ impl Framebuffer {
                 px[3] = 255; // servers leave the pad byte undefined
             }
         }
-        self.version += 1;
         self.mark(Screen { x, y, w, h });
         Ok(())
     }
@@ -419,16 +481,23 @@ impl Drop for Handle {
 
 /// Start connecting on a background thread; progress arrives through `Handle::events`.
 pub fn connect(cfg: Config) -> Handle {
+    let offer_continuous = std::env::var_os("SEEMYMAC_VNC_CONTINUOUS_UPDATES").is_some_and(|v| v == "1");
+    let offer_tight = std::env::var_os("SEEMYMAC_VNC_TIGHT_JPEG").is_some_and(|v| v == "1");
+    connect_with_encodings(cfg, offer_continuous, offer_tight)
+}
+
+fn connect_with_encodings(cfg: Config, offer_continuous: bool, offer_tight: bool) -> Handle {
     let (ev_tx, ev_rx) = channel();
     let (in_tx, in_rx) = channel();
-    let fb = Arc::new(Mutex::new(Framebuffer::default()));
+    let timing = crate::session_timing::attempt("vnc").map(|attempt| attempt.stream(0));
+    let fb = Arc::new(Mutex::new(Framebuffer { timing, ..Framebuffer::default() }));
     let socket: Closer = Arc::new(Mutex::new(None));
     let handle = Handle::from_parts(ev_rx, fb.clone(), in_tx, socket.clone());
 
     std::thread::Builder::new()
         .name(format!("rfb-{}", cfg.host))
         .spawn(move || {
-            let result = run(&cfg, &fb, &socket, in_rx, &ev_tx);
+            let result = run(&cfg, &fb, &socket, in_rx, &ev_tx, offer_continuous, offer_tight);
             let _ = ev_tx.send(Event::Disconnected(result.err().map(|e| format!("{e:#}"))));
         })
         .expect("spawn rfb thread");
@@ -441,6 +510,8 @@ fn run(
     socket: &Closer,
     input: Receiver<Input>,
     events: &Sender<Event>,
+    offer_continuous: bool,
+    offer_tight: bool,
 ) -> Result<()> {
     let stage = |t: String| {
         log::info!("{}: {t}", cfg.host);
@@ -459,11 +530,17 @@ fn run(
     stream.set_read_timeout(None).ok();
     {
         let mut f = fb.lock().unwrap();
+        if let Some(timing) = f.timing.as_mut() {
+            timing.authenticated();
+        }
         f.resize(init.width, init.height);
         f.name = init.name.clone();
     }
     stage(format!("Connected to “{}”. Waiting for the first screen image ({}×{})…", init.name, init.width, init.height));
-    send_setup(&mut stream)?;
+    // Apple's dialect keeps the existing polling setup during this trial.
+    let offer_continuous = offer_continuous && !init.apple;
+    let offer_tight = !init.apple && offer_tight;
+    send_setup(&mut stream, offer_continuous, offer_tight)?;
     let apple = init.apple;
     if apple {
         // Apple's viewer information turns on its status pushes, which announce
@@ -526,7 +603,7 @@ fn run(
         }
     });
 
-    let result = read_loop(&mut stream, &writer, fb, events, &transfers);
+    let result = read_loop(&mut stream, &writer, fb, events, &transfers, offer_continuous, offer_tight);
     stopped.store(true, std::sync::atomic::Ordering::Relaxed);
     result
 }
@@ -718,7 +795,7 @@ pub fn ard_client_reply(
     (out,)
 }
 
-fn send_setup<W: Write>(w: &mut W) -> Result<()> {
+fn send_setup<W: Write>(w: &mut W, offer_continuous: bool, offer_tight: bool) -> Result<()> {
     // 32 bpp, depth 24, little endian, true colour: R<<16 | G<<8 | B => BGRA in memory.
     let mut m = vec![0, 0, 0, 0, 32, 24, 0, 1];
     m.extend_from_slice(&255u16.to_be_bytes());
@@ -728,19 +805,58 @@ fn send_setup<W: Write>(w: &mut W) -> Result<()> {
     // SetEncodings
     let encs = [ENC_ZRLE, ENC_COPYRECT, ENC_RAW, ENC_EXT_DESKTOP_SIZE, ENC_DESKTOP_SIZE];
     m.extend_from_slice(&[2, 0]);
-    m.extend_from_slice(&(encs.len() as u16).to_be_bytes());
+    m.extend_from_slice(&(encs.len() as u16 + 2 * u16::from(offer_continuous) + 2 * u16::from(offer_tight)).to_be_bytes());
+    if offer_tight { m.extend_from_slice(&tight::ENCODING.to_be_bytes()); }
     for e in encs {
         m.extend_from_slice(&e.to_be_bytes());
     }
+    if offer_continuous {
+        m.extend_from_slice(&ENC_FENCE.to_be_bytes());
+        m.extend_from_slice(&ENC_CONTINUOUS_UPDATES.to_be_bytes());
+    }
+    if offer_tight { m.extend_from_slice(&tight::QUALITY.to_be_bytes()); }
     w.write_all(&m)?;
     Ok(())
 }
 
+fn update_region<W: Write>(w: &mut W, kind: u8, flag: bool, width: u32, height: u32) -> Result<()> {
+    let mut msg = [kind, u8::from(flag), 0, 0, 0, 0, 0, 0, 0, 0];
+    msg[6..8].copy_from_slice(&(width as u16).to_be_bytes());
+    msg[8..10].copy_from_slice(&(height as u16).to_be_bytes());
+    w.write_all(&msg)?;
+    Ok(())
+}
+
 fn request_update<W: Write>(w: &mut W, incremental: bool, width: u32, height: u32) -> Result<()> {
-    let mut m = vec![3, incremental as u8, 0, 0, 0, 0];
-    m.extend_from_slice(&(width as u16).to_be_bytes());
-    m.extend_from_slice(&(height as u16).to_be_bytes());
-    w.write_all(&m)?;
+    update_region(w, 3, incremental, width, height)
+}
+
+#[derive(Clone, Copy)]
+enum UpdateMode {
+    Polling,
+    Offered,
+    Confirmed,
+    Streaming(u32, u32),
+}
+
+/// The reader applies each update synchronously. Echo the ordering flags it can honor,
+/// leaving SyncNext and other unsupported flags clear.
+fn reply_to_fence<R: Read, W: Write>(reader: &mut R, writer: &Mutex<W>) -> Result<()> {
+    let mut header = [0; 8];
+    reader.read_exact(&mut header)?;
+    let flags = u32::from_be_bytes(header[3..7].try_into().unwrap());
+    let len = usize::from(header[7]);
+    let mut reply = [0; 9 + 64];
+    if len > 64 {
+        bail!("RFB fence payload too large");
+    }
+    reader.read_exact(&mut reply[9..9 + len])?;
+    if flags & FENCE_REQUEST != 0 {
+        reply[0] = MSG_FENCE;
+        reply[4..8].copy_from_slice(&(flags & FENCE_BLOCKS).to_be_bytes());
+        reply[8] = len as u8;
+        writer.lock().unwrap().write_all(&reply[..9 + len])?;
+    }
     Ok(())
 }
 
@@ -764,8 +880,15 @@ fn read_loop(
     fb: &Arc<Mutex<Framebuffer>>,
     events: &Sender<Event>,
     transfers: &filecopy::Transfers,
+    offer_continuous: bool,
+    offer_tight: bool,
 ) -> Result<()> {
+    let mut mode = if offer_continuous { UpdateMode::Offered } else { UpdateMode::Polling };
+    let mut received_update = false;
+    let trace = crate::session_timing::enabled();
     let mut zrle = Zrle::new();
+    let mut wire = Vec::new();
+    let mut tight = offer_tight.then(tight::Tight::default);
     let mut meter = StatsMeter::new();
     loop {
         match rd_u8(stream)? {
@@ -773,18 +896,59 @@ fn read_loop(
                 rd_u8(stream)?;
                 let rects = rd_u16(stream)?;
                 for _ in 0..rects {
-                    read_rect(stream, fb, &mut zrle)?;
+                    read_rect(stream, fb, &mut wire, &mut zrle, tight.as_mut(), trace, offer_continuous)?;
                 }
-                meter.busy(zrle.take_time());
+                meter.busy(zrle.take_time() + tight.as_mut().map_or(Duration::ZERO, |t| t.take_time()));
                 meter.picture();
                 meter.publish(fb, Decoder::Zrle);
                 let (w, h) = {
                     let f = fb.lock().unwrap();
+                    #[cfg(feature = "desktop")]
+                    let f = {
+                        let mut f = f;
+                        f.update_in_progress = false;
+                        f
+                    };
                     f.wake();
                     (f.width, f.height)
                 };
-                request_update(&mut *writer.lock().unwrap(), true, w, h)?;
+                received_update = true;
+                match mode {
+                    UpdateMode::Confirmed => {
+                        update_region(&mut *writer.lock().unwrap(), MSG_CONTINUOUS_UPDATES, true, w, h)?;
+                        mode = UpdateMode::Streaming(w, h);
+                    }
+                    UpdateMode::Streaming(old_w, old_h) if (old_w, old_h) != (w, h) => {
+                        update_region(&mut *writer.lock().unwrap(), MSG_CONTINUOUS_UPDATES, true, w, h)?;
+                        mode = UpdateMode::Streaming(w, h);
+                    }
+                    UpdateMode::Streaming(..) => {}
+                    UpdateMode::Polling | UpdateMode::Offered => {
+                        request_update(&mut *writer.lock().unwrap(), true, w, h)?;
+                    }
+                }
             }
+            MSG_CONTINUOUS_UPDATES if offer_continuous => {
+                let (w, h) = {
+                    let frame = fb.lock().unwrap();
+                    (frame.width, frame.height)
+                };
+                let mut writer = writer.lock().unwrap();
+                match mode {
+                    UpdateMode::Offered if !received_update => mode = UpdateMode::Confirmed,
+                    UpdateMode::Offered => {
+                        // The first EndOfContinuousUpdates acknowledges SetEncodings.
+                        update_region(&mut *writer, MSG_CONTINUOUS_UPDATES, true, w, h)?;
+                        mode = UpdateMode::Streaming(w, h);
+                    }
+                    UpdateMode::Streaming(..) => {
+                        request_update(&mut *writer, true, w, h)?;
+                        mode = UpdateMode::Polling;
+                    }
+                    UpdateMode::Polling | UpdateMode::Confirmed => {}
+                }
+            }
+            MSG_FENCE if offer_continuous => reply_to_fence(stream, writer)?,
             1 => {
                 // SetColourMapEntries: we always use true colour, so skip it.
                 rd_u8(stream)?;
@@ -851,7 +1015,51 @@ fn read_loop(
     }
 }
 
-fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) -> Result<()> {
+fn grow_scratch(buffer: &mut Vec<u8>, size: usize) {
+    if size > buffer.len() {
+        if size > buffer.capacity() {
+            // Avoid doubling past the retention limit for frames within that limit.
+            let capacity = if size <= MAX_RETAINED_SCRATCH {
+                size.max(buffer.capacity().saturating_mul(2).min(MAX_RETAINED_SCRATCH))
+            } else {
+                size
+            };
+            buffer.reserve_exact(capacity - buffer.len());
+        }
+        buffer.resize(size, 0);
+    }
+}
+
+fn release_large_scratch(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > MAX_RETAINED_SCRATCH {
+        *buffer = Vec::new();
+    }
+}
+
+fn resize_rfb(frame: &mut Framebuffer, w: u32, h: u32, preserve: bool) {
+    if !preserve {
+        frame.resize(w, h);
+        return;
+    }
+    // An ExtendedDesktopSize reply to a new full request can repeat the layout.
+    // Retain overlapping pixels so adjusting the subscription needs no full request.
+    let (old_w, old_h) = (frame.width, frame.height);
+    let old = std::mem::take(&mut frame.bgra);
+    frame.resize(w, h);
+    let row_bytes = w.min(old_w) as usize * 4;
+    for y in 0..h.min(old_h) as usize {
+        let (src, dst) = (y * old_w as usize * 4, y * w as usize * 4);
+        frame.bgra[dst..dst + row_bytes].copy_from_slice(&old[src..src + row_bytes]);
+    }
+}
+
+/// One rectangle of a session that did not negotiate Tight (the CPU benchmark in arch_bench.rs).
+#[cfg(test)]
+pub(crate) fn read_plain_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8>, zrle: &mut Zrle) -> Result<()> {
+    read_rect(r, fb, wire, zrle, None, false, false)
+}
+
+fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, wire: &mut Vec<u8>, zrle: &mut Zrle, tight: Option<&mut tight::Tight>, trace: bool, preserve_on_resize: bool) -> Result<()> {
     let x = rd_u16(r)? as u32;
     let y = rd_u16(r)? as u32;
     let w = rd_u16(r)? as u32;
@@ -862,27 +1070,39 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
             if (w as u64) * (h as u64) > MAX_PIXELS {
                 bail!("raw rectangle too large");
             }
-            let data = read_exact_n(r, (w * h * 4) as usize)?;
-            fb.lock().unwrap().put_raw(x, y, w, h, &data)?;
+            let bytes = w as usize * h as usize * 4;
+            grow_scratch(wire, bytes);
+            r.read_exact(&mut wire[..bytes])?;
+            write_rect(fb, trace, bytes, |f| f.put_raw(x, y, w, h, &wire[..bytes]))?;
+            release_large_scratch(wire);
         }
         ENC_ZRLE => {
             let n = rd_u32(r)? as usize;
             if n > 1 << 26 {
                 bail!("ZRLE rectangle too large");
             }
-            let compressed = read_exact_n(r, n)?;
-            let pixels = zrle.decode(&compressed, w, h)?;
-            fb.lock().unwrap().put_raw(x, y, w, h, &pixels)?;
+            grow_scratch(wire, n);
+            r.read_exact(&mut wire[..n])?;
+            let pixels = zrle.decode_pixels(&wire[..n], w, h)?;
+            write_rect(fb, trace, pixels.len(), |f| f.put_raw(x, y, w, h, pixels))?;
+            release_large_scratch(&mut zrle.pixels);
+            release_large_scratch(wire);
+        }
+        tight::ENCODING => {
+            let Some(tight) = tight else { bail!("server sent Tight without negotiation") };
+            let pixels = tight.read(r, w, h)?;
+            write_rect(fb, trace, pixels.len(), |f| f.put_raw(x, y, w, h, pixels))?;
         }
         ENC_COPYRECT => {
             let sx = rd_u16(r)? as u32;
             let sy = rd_u16(r)? as u32;
-            fb.lock().unwrap().copy_rect(sx, sy, x, y, w, h)?;
+            write_rect(fb, trace, w as usize * h as usize * 8, |f| f.copy_rect(sx, sy, x, y, w, h))?;
         }
         ENC_DESKTOP_SIZE => {
             check_size(w, h)?;
             let mut f = fb.lock().unwrap();
-            f.resize(w, h);
+            f.begin_update();
+            resize_rfb(&mut f, w, h, preserve_on_resize);
             f.screens.clear();
         }
         ENC_EXT_DESKTOP_SIZE => {
@@ -904,8 +1124,9 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
                 if y == 0 {
                     check_size(w, h)?;
                     let mut f = fb.lock().unwrap();
+                    f.begin_update();
                     if f.width != w || f.height != h {
-                        f.resize(w, h);
+                        resize_rfb(&mut f, w, h, preserve_on_resize);
                     }
                     // Left-to-right order so "monitor 1/2" are stable.
                     screens.sort_by_key(|s| (s.x, s.y));
@@ -919,24 +1140,55 @@ fn read_rect<R: Read>(r: &mut R, fb: &Arc<Mutex<Framebuffer>>, zrle: &mut Zrle) 
     Ok(())
 }
 
+fn write_rect(fb: &Mutex<Framebuffer>, trace: bool, bytes: usize, write: impl FnOnce(&mut Framebuffer) -> Result<()>) -> Result<()> {
+    let requested = trace.then(Instant::now);
+    let mut frame = fb.lock().unwrap();
+    let acquired = trace.then(Instant::now);
+    frame.begin_update();
+    write(&mut frame)?;
+    let (Some(requested), Some(acquired)) = (requested, acquired) else { return Ok(()) };
+    if let Some(timing) = frame.timing.as_mut() {
+        timing.copied(bytes, acquired.duration_since(requested), acquired.elapsed());
+        if bytes > 0 {
+            frame.record_decoded(None);
+        }
+    }
+    Ok(())
+}
+
 /// ZRLE decoder (RFC 6143 §7.7.6). The zlib stream persists for the whole connection.
 pub struct Zrle {
     inflate: flate2::Decompress,
+    data: Vec<u8>,
+    pixels: Vec<u8>,
     /// Time spent decoding since [`Zrle::take_time`] was last called.
     time: Duration,
 }
 
 impl Zrle {
     pub fn new() -> Self {
-        Self { inflate: flate2::Decompress::new(true), time: Duration::ZERO }
+        Self { inflate: flate2::Decompress::new(true), data: Vec::new(), pixels: Vec::new(), time: Duration::ZERO }
     }
 
     /// Decode one rectangle to tightly packed BGRA (alpha 255).
     pub fn decode(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+        let size = self.decode_timed(compressed, w, h)?;
+        let mut pixels = std::mem::take(&mut self.pixels);
+        pixels.truncate(size);
+        Ok(pixels)
+    }
+
+    fn decode_pixels(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<&[u8]> {
+        let size = self.decode_timed(compressed, w, h)?;
+        Ok(&self.pixels[..size])
+    }
+
+    fn decode_timed(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<usize> {
         let t = Instant::now();
-        let r = self.decode_inner(compressed, w, h);
+        let result = self.decode_inner(compressed, w, h);
         self.time += t.elapsed();
-        r
+        release_large_scratch(&mut self.data);
+        result
     }
 
     /// Decoding time since the last call.
@@ -944,43 +1196,51 @@ impl Zrle {
         std::mem::take(&mut self.time)
     }
 
-    fn decode_inner(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
+    fn decode_inner(&mut self, compressed: &[u8], w: u32, h: u32) -> Result<usize> {
         if (w as u64) * (h as u64) > MAX_PIXELS {
             bail!("ZRLE rectangle too large");
         }
-        let mut data = Vec::with_capacity(compressed.len() * 4 + 64);
+        let size = w as usize * h as usize * 4;
+        let limit = ((size + 1024) * 2).min(isize::MAX as usize - 1);
         let start_in = self.inflate.total_in();
-        loop {
-            let consumed = (self.inflate.total_in() - start_in) as usize;
-            if consumed >= compressed.len() {
-                break;
+        let start_out = self.inflate.total_out();
+        let mut written = 0;
+        let mut consumed = 0;
+        while consumed < compressed.len() || written == self.data.len() && written != 0 {
+            if written == self.data.len() {
+                let next = (written + (1 << 16)).max(written.saturating_mul(2)).min(limit + 1);
+                grow_scratch(&mut self.data, next);
             }
-            data.reserve(1 << 16);
-            let before_out = self.inflate.total_out();
-            self.inflate
-                .decompress_vec(&compressed[consumed..], &mut data, flate2::FlushDecompress::Sync)
+            let end = self.data.len().min(limit + 1);
+            let status = self.inflate
+                .decompress(&compressed[consumed..], &mut self.data[written..end], flate2::FlushDecompress::Sync)
                 .map_err(|e| anyhow!("ZRLE data is corrupt: {e}"))?;
-            if self.inflate.total_out() == before_out && (self.inflate.total_in() - start_in) as usize == consumed {
-                break; // no progress
-            }
-            if data.len() > (w as usize * h as usize * 4 + 1024) * 2 {
+            let next_in = (self.inflate.total_in() - start_in) as usize;
+            let next_out = (self.inflate.total_out() - start_out) as usize;
+            if next_out > limit {
                 bail!("ZRLE data larger than the rectangle");
             }
+            if status == flate2::Status::StreamEnd || (next_in == consumed && next_out == written) {
+                written = next_out;
+                break;
+            }
+            consumed = next_in;
+            written = next_out;
         }
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        let mut c = Cursor { d: &data, i: 0 };
+        grow_scratch(&mut self.pixels, size);
+        let mut c = Cursor { d: &self.data[..written], i: 0 };
         let mut ty = 0;
         while ty < h {
             let th = (h - ty).min(64);
             let mut tx = 0;
             while tx < w {
                 let tw = (w - tx).min(64);
-                decode_tile(&mut c, &mut out, w, tx, ty, tw, th)?;
+                decode_tile(&mut c, &mut self.pixels[..size], w, tx, ty, tw, th)?;
                 tx += 64;
             }
             ty += 64;
         }
-        Ok(out)
+        Ok(size)
     }
 }
 
@@ -1249,11 +1509,20 @@ mod tests {
         auth: impl FnOnce(&mut TcpStream) -> bool + Send + 'static,
         script: impl FnOnce(&mut TcpStream) + Send + 'static,
     ) -> (u16, std::thread::JoinHandle<()>) {
+        fake_server_with_banner(b"RFB 003.889\n", sec_types, auth, script)
+    }
+
+    fn fake_server_with_banner(
+        banner: &'static [u8; 12],
+        sec_types: Vec<u8>,
+        auth: impl FnOnce(&mut TcpStream) -> bool + Send + 'static,
+        script: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<()>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let t = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            s.write_all(b"RFB 003.889\n").unwrap();
+            s.write_all(banner).unwrap();
             let _ = read_exact_n(&mut s, 12).unwrap();
             let mut offer = vec![sec_types.len() as u8];
             offer.extend(&sec_types);
@@ -1307,6 +1576,142 @@ mod tests {
         read_exact_n(s, 10).unwrap(); // FramebufferUpdateRequest
     }
 
+    #[test]
+    fn continuous_updates_negotiation_resize_and_idle_on_delayed_connections() {
+        fn expect_region(s: &mut TcpStream, kind: u8, flag: u8, w: u8, h: u8) {
+            assert_eq!(read_exact_n(s, 10).unwrap(), [kind, flag, 0, 0, 0, 0, 0, w, 0, h]);
+        }
+
+        fn expect_idle(s: &mut TcpStream) {
+            s.set_read_timeout(Some(Duration::from_millis(60))).unwrap();
+            let error = rd_u8(s).unwrap_err();
+            let io = error.downcast_ref::<std::io::Error>().unwrap();
+            assert!(matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        }
+
+        fn send_pixels(s: &mut TcpStream, x: u16, y: u16, value: u8) {
+            let mut msg = vec![0, 0, 0, 1];
+            msg.extend(rect_header(x, y, 1, 1, ENC_RAW));
+            msg.extend([value, 7, 9, 0]);
+            std::thread::sleep(Duration::from_millis(25));
+            s.write_all(&msg).unwrap();
+        }
+
+        fn send_layout(s: &mut TcpStream) {
+            let mut msg = vec![0, 0, 0, 1];
+            msg.extend(rect_header(0, 0, 12, 6, ENC_EXT_DESKTOP_SIZE));
+            msg.extend([1, 0, 0, 0]);
+            msg.extend(1u32.to_be_bytes());
+            for value in [0u16, 0, 12, 6] {
+                msg.extend(value.to_be_bytes());
+            }
+            msg.extend(0u32.to_be_bytes());
+            s.write_all(&msg).unwrap();
+        }
+
+        for (supported, early_confirmation) in [(false, false), (true, false), (true, true)] {
+            let (port, server) = fake_server_with_banner(b"RFB 003.008\n", vec![1], |_| true, move |s| {
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                s.set_nodelay(true).unwrap();
+                read_exact_n(s, 20).unwrap();
+                let encodings = read_exact_n(s, 4).unwrap();
+                let count = u16::from_be_bytes([encodings[2], encodings[3]]) as usize;
+                let encodings = read_exact_n(s, count * 4).unwrap();
+                assert!(encodings.chunks_exact(4).any(|e| e == ENC_CONTINUOUS_UPDATES.to_be_bytes()));
+                assert!(encodings.chunks_exact(4).any(|e| e == ENC_FENCE.to_be_bytes()));
+                expect_region(s, 3, 0, 8, 4);
+                if supported {
+                    s.write_all(&[MSG_FENCE, 0, 0, 0, 128, 0, 0, 7, 2, 42, 73]).unwrap();
+                    assert_eq!(read_exact_n(s, 11).unwrap(), [MSG_FENCE, 0, 0, 0, 0, 0, 0, 3, 2, 42, 73]);
+                }
+                if early_confirmation {
+                    s.write_all(&[MSG_CONTINUOUS_UPDATES]).unwrap();
+                    expect_idle(s); // the initial full update hasn't landed yet
+                }
+                send_pixels(s, 0, 0, 10);
+                if !early_confirmation {
+                    expect_region(s, 3, 1, 8, 4);
+                }
+                if supported {
+                    if !early_confirmation {
+                        s.write_all(&[MSG_CONTINUOUS_UPDATES]).unwrap();
+                    }
+                    expect_region(s, MSG_CONTINUOUS_UPDATES, 1, 8, 4);
+                }
+                for value in [20, 30, 40] {
+                    send_pixels(s, 1, 1, value);
+                    if !supported {
+                        expect_region(s, 3, 1, 8, 4);
+                    }
+                }
+                expect_idle(s);
+                send_layout(s);
+                if supported {
+                    expect_region(s, MSG_CONTINUOUS_UPDATES, 1, 12, 6);
+                } else {
+                    expect_region(s, 3, 1, 12, 6);
+                }
+                // A layout reply of the same size must not start a repaint loop.
+                send_layout(s);
+                if !supported {
+                    expect_region(s, 3, 1, 12, 6);
+                }
+                send_pixels(s, 11, 5, 71);
+                if supported {
+                    expect_idle(s);
+                    s.write_all(&[MSG_CONTINUOUS_UPDATES]).unwrap();
+                    expect_region(s, 3, 1, 12, 6);
+                } else {
+                    expect_region(s, 3, 1, 12, 6);
+                }
+                send_pixels(s, 0, 0, 99);
+                expect_region(s, 3, 1, 12, 6);
+                expect_idle(s);
+            });
+            let cfg = Config { host: "127.0.0.1".into(), port, username: String::new(), password: String::new() };
+            let handle = connect_with_encodings(cfg, true, false);
+            wait_event(&handle, |event| matches!(event, Event::Disconnected(_)));
+            server.join().unwrap();
+            let frame = handle.fb.lock().unwrap();
+            assert_eq!((frame.width, frame.height), (12, 6));
+            assert_eq!(&frame.bgra[..4], &[99, 7, 9, 255]);
+            assert_eq!(&frame.bgra[(12 + 1) * 4..(12 + 2) * 4], &[40, 7, 9, 255]);
+            assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &[71, 7, 9, 255]);
+        }
+    }
+
+    #[test]
+    fn tight_offer_preserves_lossless_rectangles_on_the_wire() {
+        let (port, server) = fake_server_with_banner(b"RFB 003.008\n", vec![1], |_| true, |s| {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            read_exact_n(s, 20).unwrap();
+            let header = read_exact_n(s, 4).unwrap();
+            assert_eq!(header[0], 2);
+            let count = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let bytes = read_exact_n(s, count * 4).unwrap();
+            assert_eq!(&bytes[..4], &tight::ENCODING.to_be_bytes());
+            for encoding in [tight::QUALITY, ENC_RAW, ENC_COPYRECT, ENC_ZRLE] {
+                assert!(bytes.chunks_exact(4).any(|item| item == encoding.to_be_bytes()));
+            }
+            read_exact_n(s, 10).unwrap();
+            let mut update = vec![0, 0, 0, 3];
+            update.extend(rect_header(0, 0, 1, 1, tight::ENCODING));
+            update.extend([0x80, 9, 10, 11]);
+            update.extend(rect_header(1, 0, 1, 1, ENC_RAW));
+            update.extend([1, 2, 3, 0]);
+            update.extend(rect_header(2, 0, 2, 1, ENC_COPYRECT));
+            update.extend([0, 0, 0, 0]);
+            s.write_all(&update).unwrap();
+            read_exact_n(s, 10).unwrap();
+        });
+        let cfg = Config { host: "127.0.0.1".into(), port, username: String::new(), password: String::new() };
+        let handle = connect_with_encodings(cfg, false, true);
+        wait_event(&handle, |event| matches!(event, Event::Disconnected(_)));
+        server.join().unwrap();
+        assert_eq!(&handle.fb.lock().unwrap().bgra[..16], &[11, 10, 9, 255, 1, 2, 3, 255, 11, 10, 9, 255, 1, 2, 3, 255]);
+    }
+
     fn wait_event(h: &Handle, pred: impl Fn(&Event) -> bool) -> Event {
         loop {
             let e = h.events.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for event");
@@ -1318,12 +1723,18 @@ mod tests {
 
     #[test]
     fn end_to_end_none_auth_raw_copyrect_and_input() {
-        let (port, srv) = fake_server(vec![1], |_| true, |s| {
+        let (ready, tracking_enabled) = std::sync::mpsc::channel();
+        let (next_rect, resume) = std::sync::mpsc::channel();
+        let (port, srv) = fake_server(vec![1], |_| true, move |s| {
             drain_client_setup(s);
+            tracking_enabled.recv_timeout(Duration::from_secs(5)).unwrap();
             // One update: fill 2x1 at (0,0) with red then CopyRect it to (4,2).
             let mut m = vec![0, 0, 0, 2];
             m.extend(rect_header(0, 0, 2, 1, ENC_RAW));
             m.extend([0, 0, 255, 0, 0, 0, 255, 0]); // BGRX red, red
+            s.write_all(&m).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            m.clear();
             m.extend(rect_header(4, 2, 2, 1, ENC_COPYRECT));
             m.extend(0u16.to_be_bytes());
             m.extend(0u16.to_be_bytes());
@@ -1354,13 +1765,43 @@ mod tests {
         let h = connect(Config { host: "127.0.0.1".into(), port, username: String::new(), password: String::new() });
         let Event::Connected { width, height, name } = wait_event(&h, |e| matches!(e, Event::Connected { .. })) else { unreachable!() };
         assert_eq!((width, height, name.as_str()), (8, 4, "Test"));
-        // Wait for the pixels to land.
+        let base = {
+            let mut frame = h.fb.lock().unwrap();
+            frame.dirty = Some(Vec::new());
+            frame.version
+        };
+        ready.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let f = h.fb.lock().unwrap();
+                if f.version > base {
+                    assert_eq!(f.version, base + 1);
+                    #[cfg(feature = "desktop")]
+                    assert!(f.update_in_progress);
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "first rectangle never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        next_rect.send(()).unwrap();
+        // Wait for both rectangles to land and for the decoder to publish them.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             {
                 let f = h.fb.lock().unwrap();
                 let px = |x: usize, y: usize| f.bgra[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4].to_vec();
-                if px(0, 0) == [0, 0, 255, 255] {
+                #[cfg(feature = "desktop")]
+                let complete = !f.update_in_progress;
+                #[cfg(not(feature = "desktop"))]
+                let complete = true;
+                if f.version >= base + 2 && complete {
+                    assert_eq!(f.dirty_since(base), Some([
+                        Screen { x: 0, y: 0, w: 2, h: 1 },
+                        Screen { x: 4, y: 2, w: 2, h: 1 },
+                    ].as_slice()));
+                    assert_eq!(px(0, 0), [0, 0, 255, 255]);
                     assert_eq!(px(1, 0), [0, 0, 255, 255]);
                     assert_eq!(px(4, 2), [0, 0, 255, 255], "CopyRect");
                     assert_eq!(px(5, 2), [0, 0, 255, 255]);
@@ -1562,9 +2003,15 @@ mod tests {
 
         f.dirty = Some(Vec::new());
         f.resize(100, 50);
-        f.put_raw(1, 2, 3, 4, &[0; 48]).unwrap();
-        f.copy_rect(0, 0, 10, 20, 2, 2).unwrap();
-        assert_eq!(f.take_dirty(), [r(0, 0, 100, 50), r(1, 2, 3, 4), r(10, 20, 2, 2)]);
+        f.take_dirty();
+        let base = f.version;
+        f.put_raw(1, 2, 3, 4, &[17; 48]).unwrap();
+        f.copy_rect(1, 2, 10, 20, 2, 2).unwrap();
+        let damage = [r(1, 2, 3, 4), r(10, 20, 2, 2)];
+        assert_eq!(f.dirty_since(base), Some(damage.as_slice()));
+        assert_eq!(f.crop(damage[1]), f.crop(r(1, 2, 2, 2)));
+        assert_eq!(f.take_dirty(), damage);
+        assert_eq!(f.dirty_since(base), None);
         assert!(f.take_dirty().is_empty());
 
         // A failed write records nothing.
@@ -1668,6 +2115,57 @@ mod tests {
         assert_eq!(&px[0..3], &[9, 9, 9]);
         assert_eq!(&px[2 * 4..2 * 4 + 3], &[9, 9, 9]);
         assert_eq!(&px[3 * 4..3 * 4 + 3], &[8, 8, 8]);
+    }
+
+    #[test]
+    fn rectangle_scratch_survives_raw_zrle_and_resize() {
+        let fb = Arc::new(Mutex::new(Framebuffer::default()));
+        fb.lock().unwrap().resize(8, 4);
+        let mut wire = Vec::new();
+        let mut decoder = Zrle::new();
+        let mut encoder = flate2::Compress::new(flate2::Compression::default(), true);
+        let mut first = rect_header(0, 0, 8, 4, ENC_RAW);
+        first.extend([31, 47, 63, 0].repeat(32));
+        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
+        let wire_address = wire.as_ptr();
+
+        let update = |compressed: Vec<u8>, w, h| {
+            let mut rect = rect_header(0, 0, w, h, ENC_ZRLE);
+            rect.extend((compressed.len() as u32).to_be_bytes());
+            rect.extend(compressed);
+            rect
+        };
+        let first = update(zlib_chunk(&mut encoder, &[1, 10, 20, 30]), 8, 4);
+        read_rect(&mut std::io::Cursor::new(first), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
+        let pixel_address = decoder.pixels.as_ptr();
+        let inflate_address = decoder.data.as_ptr();
+        assert_eq!(fb.lock().unwrap().bgra, [10, 20, 30, 255].repeat(32));
+
+        let resize = rect_header(0, 0, 3, 2, ENC_DESKTOP_SIZE);
+        read_rect(&mut std::io::Cursor::new(resize), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
+        let second = update(zlib_chunk(&mut encoder, &[1, 40, 50, 60]), 3, 2);
+        read_rect(&mut std::io::Cursor::new(second), &fb, &mut wire, &mut decoder, None, false, false).unwrap();
+        assert_eq!(fb.lock().unwrap().bgra, [40, 50, 60, 255].repeat(6));
+        assert_eq!(wire.as_ptr(), wire_address);
+        assert_eq!(decoder.pixels.as_ptr(), pixel_address);
+        assert_eq!(decoder.data.as_ptr(), inflate_address);
+
+        let last = update(zlib_chunk(&mut encoder, &[0, 1, 2]), 3, 2);
+        assert!(read_rect(&mut std::io::Cursor::new(last), &fb, &mut wire, &mut decoder, None, false, false).is_err());
+        assert_eq!(fb.lock().unwrap().bgra, [40, 50, 60, 255].repeat(6));
+    }
+
+    #[test]
+    fn oversized_scratch_is_released_and_inflate_is_bounded() {
+        let mut scratch = Vec::with_capacity(MAX_RETAINED_SCRATCH + 1);
+        release_large_scratch(&mut scratch);
+        assert_eq!(scratch.capacity(), 0);
+
+        let mut comp = flate2::Compress::new(flate2::Compression::default(), true);
+        let mut dec = Zrle::new();
+        let large = zlib_chunk(&mut comp, &[0; 4096]);
+        let error = dec.decode(&large, 1, 1).unwrap_err();
+        assert!(error.to_string().contains("larger than the rectangle"));
     }
 
     #[test]

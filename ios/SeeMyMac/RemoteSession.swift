@@ -20,9 +20,10 @@ final class RemoteSession {
     private(set) var size = CGSize.zero
     /// How the picture is keeping up, refreshed once a second (for the stats overlay).
     private(set) var stats = SmmStats()
-    /// Pictures the screen actually drew per second over the last second.
-    private(set) var shownPerSecond = 0.0
+    private(set) var diagnosticsText = ""
+    @ObservationIgnored private var statsVisible = false
     @ObservationIgnored private var statsAt = Date()
+    @ObservationIgnored private var tracedVersion: UInt64 = 0
 
     /// The view drawing the picture, while the session's screen is showing; it is fed on
     /// each tick. Without one (back at the list) the display link only drains events, so it
@@ -187,6 +188,11 @@ final class RemoteSession {
         size = .zero
         lastPointer = nil
         renderer?.reset()
+        ScreenRenderer.prepare()
+        statsAt = Date()
+        stats = SmmStats()
+        diagnosticsText = ""
+        tracedVersion = 0
         let port = UInt16(clamping: port)
         switch kind {
         case .highPerformance: raw = smm_hp_connect(host, port, username, password)
@@ -404,18 +410,38 @@ final class RemoteSession {
 
     // MARK: Polling
 
+    func setStatsVisible(_ visible: Bool) {
+        statsVisible = visible
+        if visible, let raw { refreshStats(from: raw) }
+    }
+
+    private func refreshStats(from raw: OpaquePointer) {
+        stats = smm_session_stats(raw)
+        if let text = smm_session_diagnostics_text(raw) {
+            diagnosticsText = String(cString: text)
+            smm_string_free(text)
+        }
+    }
+
     private func tick() {
         guard let raw else { return }
         let elapsed = Date().timeIntervalSince(statsAt)
         if elapsed >= 1 {
             statsAt = Date()
-            stats = smm_session_stats(raw)
-            shownPerSecond = Double(renderer?.takeDraws() ?? 0) / elapsed
+            let draws = renderer?.takeDraws() ?? 0
+            if ScreenRenderer.traceFrames {
+                smm_session_trace_frame(raw, 0, true, UInt64(draws))
+            }
+            if statsVisible { refreshStats(from: raw) }
             refreshDisplays()
         }
         poll()
         if let renderer {
             let now = renderer.update(from: raw)
+            if ScreenRenderer.traceFrames, renderer.submittedVersion != tracedVersion {
+                tracedVersion = renderer.submittedVersion
+                smm_session_trace_frame(raw, tracedVersion, false, 0)
+            }
             if now != size {
                 size = now
                 refreshDisplays()

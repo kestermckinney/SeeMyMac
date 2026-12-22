@@ -1,0 +1,124 @@
+name: Windows x64 check
+
+# Run by hand (PERFORMANCE_PLAN.md W1) on GitHub's x64 Windows runner:
+#   compare   the x86 and x64 builds of the same source: decode benchmark, launch time,
+#             idle CPU and memory.
+#   installer builds the combined installer, then installs the latest published release
+#             (x86 on this PC), upgrades it to the new installer's x64 build, checks the saved
+#             data survives, uninstalls and installs again from clean.
+
+on:
+  workflow_dispatch:
+  # Also when the installer or these checks change (a hand-run workflow must be on main first).
+  push:
+    paths:
+      - .github/workflows/windows-x64-check.yml
+      - packaging/ci/build-windows.ps1
+      - packaging/ci/windows-*.ps1
+      - packaging/windows/**
+      - tools/build-installers.ps1
+      - src/arch_bench.rs
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    name: x86 and x64 compared
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust and the build tools
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target i686-pc-windows-msvc,x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit 1 }
+          rustup default 1.100.0
+          choco install -y --no-progress nasm
+          if ($LASTEXITCODE) { exit 1 }
+          "$env:ProgramFiles\NASM" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors
+      - name: Build both
+        shell: pwsh
+        run: |
+          foreach ($t in 'i686-pc-windows-msvc', 'x86_64-pc-windows-msvc') {
+            cargo build --locked --release --bin see_my_mac --target $t
+            if ($LASTEXITCODE) { exit 1 }
+            cargo test --locked --release --lib --target $t --no-run
+            if ($LASTEXITCODE) { exit 1 }
+          }
+      - name: Decode benchmark (interleaved, two rounds)
+        shell: pwsh
+        run: |
+          foreach ($round in 1, 2) {
+            foreach ($t in 'i686-pc-windows-msvc', 'x86_64-pc-windows-msvc') {
+              Write-Host "== round $round $t"
+              cargo test --locked --release --lib --target $t arch_benchmark -- --ignored --nocapture --test-threads 1 |
+                Select-String '^bench' | ForEach-Object { "$t round$round $($_.Line)" } | Tee-Object -Append bench.txt
+              if ($LASTEXITCODE) { exit 1 }
+            }
+          }
+      # H3: Direct3D 11 decoder profiles and Media Foundation decoders on this runner.
+      - name: Hardware video probe
+        shell: pwsh
+        run: |
+          cargo test --locked --release --lib --target x86_64-pc-windows-msvc hp::winvideo -- --include-ignored --nocapture --test-threads 1 |
+            Tee-Object video-probe.txt
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Launch, idle CPU and memory (interleaved)
+        shell: pwsh
+        run: |
+          ./packaging/ci/windows-launch-sample.ps1 -Runs 10 -IdleSeconds 8 -Exe `
+            "x86=target/i686-pc-windows-msvc/release/see_my_mac.exe", "x64=target/x86_64-pc-windows-msvc/release/see_my_mac.exe" |
+            Tee-Object launch.csv
+      - name: Sizes
+        shell: pwsh
+        run: |
+          Get-Item target/i686-pc-windows-msvc/release/see_my_mac.exe, target/x86_64-pc-windows-msvc/release/see_my_mac.exe |
+            ForEach-Object { "{0} {1:N0} bytes" -f $_.FullName, $_.Length } | Tee-Object sizes.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: x86-x64-comparison
+          path: |
+            bench.txt
+            video-probe.txt
+            launch.csv
+            sizes.txt
+          if-no-files-found: warn
+
+  installer:
+    name: Installer upgrade and clean install
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the installer
+        shell: pwsh
+        run: ./packaging/ci/build-windows.ps1
+      - name: Download the latest published installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern 'SeeMyMac-*-setup.exe' --dir published
+          if ($LASTEXITCODE) { exit 1 }
+          Get-ChildItem published
+      - name: Upgrade, retained data and clean install
+        shell: pwsh
+        run: |
+          $old = (Get-ChildItem published/SeeMyMac-*-setup.exe | Select-Object -First 1).FullName
+          $new = (Get-ChildItem target/installers/SeeMyMac-*-setup.exe | Where-Object Name -notmatch 'debug' | Select-Object -First 1).FullName
+          ./packaging/ci/windows-upgrade-check.ps1 -OldInstaller $old -NewInstaller $new -Expect x64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: target/installers/SeeMyMac-*-setup.exe
+          if-no-files-found: error

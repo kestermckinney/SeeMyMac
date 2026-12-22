@@ -1,6 +1,7 @@
 //! Application controller: owns the connection store, window state and live sessions.
 //! Rendering lives in `view.rs`.
 
+use crate::desktop_tiles::{self, make_image, MonitorImage, StagedImage};
 use crate::geometry;
 use crate::hp;
 use crate::model::{self, Connection, Proto, Scaling, Store};
@@ -14,7 +15,7 @@ use crate::vault;
 use gpui::*;
 use smallvec::SmallVec;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,8 +70,9 @@ enum UpdateMsg {
     Failed(String),
 }
 
+#[derive(Clone)]
 pub struct Tile {
-    pub image: Arc<RenderImage>,
+    pub(crate) image: MonitorImage,
     pub size: (u32, u32),
     /// Which remote monitor this is (0-based).
     pub monitor: usize,
@@ -85,7 +87,7 @@ pub struct Session {
     pub conn_id: String,
     pub status: Status,
     pub handle: Option<rfb::Handle>,
-    remote_mods: [bool; 4],
+    pub(crate) remote_mods: [bool; 4],
     pub user: String,
     pub pass: String,
     pub scaling: Scaling,
@@ -97,8 +99,9 @@ pub struct Session {
     pub size: (u32, u32),
     pub monitors: u32,
     pub tiles: Vec<Tile>,
-    seen_version: u64,
+    pub(crate) seen_version: u64,
     seen_mon: Option<Mon>,
+    tile_eligible: bool,
     last_build: Instant,
     ever_connected: bool,
     /// When to take this connection's screenshot (once each time it connects).
@@ -211,6 +214,9 @@ pub struct PwPrompt {
 }
 
 pub struct App {
+    pub(crate) show_session_stats: bool,
+    pub launch_start: Option<Instant>,
+    pub(crate) launch_frame_scheduled: bool,
     pub store: Store,
     pub settings: Settings,
     pub settings_tab: SettingsTab,
@@ -239,6 +245,8 @@ pub struct App {
     pub update_checker: fn() -> crate::update::CheckResult,
     /// Connection threads signal this when a new picture is ready.
     wake: async_channel::Sender<()>,
+    pub(crate) pace_presentation: bool,
+    frame_pending: bool,
     pub hp_result: Option<String>,
     /// Window-chrome actions taken (also lets tests observe them; the test platform
     /// ignores quit and window moves).
@@ -336,13 +344,57 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Build a gpui image from tightly packed BGRA pixels.
-pub(crate) fn make_image(w: u32, h: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
-    let buf = image::RgbaImage::from_raw(w, h, bgra)?;
-    Some(Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1))))
+enum MonitorPixels {
+    Reuse(Tile),
+    Copy { monitor: usize, size: (u32, u32), image: StagedImage },
+}
+
+/// Take an owned snapshot of the affected monitors. GPUI takes ownership of the copied
+/// pixels when the snapshot is turned into images.
+fn stage_monitors(
+    frame: &rfb::Framebuffer,
+    rects: &[(usize, rfb::Screen)],
+    previous: &[Tile],
+    damage: Option<&[rfb::Screen]>,
+    tiled: bool,
+) -> Option<(SmallVec<[MonitorPixels; 2]>, usize)> {
+    if frame.bgra.len() != frame.width as usize * frame.height as usize * 4 {
+        return None;
+    }
+    let mut bytes = 0;
+    let mut staged = SmallVec::new();
+    for (index, &(monitor, r)) in rects.iter().enumerate() {
+        let previous = previous.get(index).filter(|tile| tile.monitor == monitor && tile.size == (r.w, r.h));
+        if let Some(tile) = previous {
+            if (tiled || !tile.image.is_grid()) && damage.is_some_and(|damage| !desktop_tiles::affected(r, damage)) {
+                staged.push(MonitorPixels::Reuse(tile.clone()));
+                continue;
+            }
+        }
+        let (image, copied) = desktop_tiles::stage(frame, r, previous.map(|tile| &tile.image), damage, tiled);
+        bytes += copied;
+        staged.push(MonitorPixels::Copy { monitor, size: (r.w, r.h), image });
+    }
+    Some((staged, bytes))
+}
+
+impl MonitorPixels {
+    fn into_tile(self) -> Option<Tile> {
+        match self {
+            Self::Reuse(tile) => Some(tile),
+            Self::Copy { monitor, size, image } => {
+                let image = image.build()?;
+                Some(Tile { image, size, monitor, resolution: size })
+            }
+        }
+    }
 }
 
 impl App {
+    pub fn trace_launch(elapsed: Duration, event: &str) {
+        eprintln!("launch_timing {event} {:.3} ms", elapsed.as_secs_f64() * 1000.0);
+    }
+
     pub fn new(store: Store, font: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::with_settings(store, Settings::default(), font, window, cx)
     }
@@ -354,7 +406,12 @@ impl App {
         let shown = store.connections.iter().filter(|_| settings.save_screenshots).map(|c| c.id.as_str());
         let shots = Shots::load(settings.screenshots_dir(), shown);
         let mut app = Self {
+            show_session_stats: false,
+            launch_start: None,
+            launch_frame_scheduled: false,
             wake,
+            pace_presentation: std::env::var_os("SEEMYMAC_PRESENTATION_PACING").as_deref() == Some(std::ffi::OsStr::new("1")),
+            frame_pending: false,
             store,
             settings,
             settings_tab: SettingsTab::General,
@@ -412,21 +469,32 @@ impl App {
             span_opening: false,
             _poll: None,
         };
-        // Wake for each new picture (so it is drawn at once, not up to a poll
-        // interval later), and at least every 33 ms for connection events.
-        app._poll = Some(cx.spawn_in(window, async move |this, cx| loop {
-            let timer = cx.background_executor().timer(Duration::from_millis(33));
-            futures_lite::future::or(timer, async {
-                let _ = woken.recv().await;
-            })
-            .await;
-            // Always in this (the main) window: `update_in` would use the window that last drew
-            // the app, which is a spanning window once one is open.
-            let ticked = cx.update(|window, cx| this.update(cx, |this, cx| this.tick(window, cx)));
-            if !matches!(ticked, Ok(Ok(()))) {
-                break;
+        // Picture and update producers wake the loop directly. Use the fast fallback for
+        // session events, clipboard checks and edge scrolling, and while discovery is open.
+        app._poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut interval = IDLE_POLL;
+            loop {
+                let timer = cx.background_executor().timer(interval);
+                futures_lite::future::or(timer, async {
+                    let _ = woken.recv().await;
+                })
+                .await;
+                // Always use the main window, even when a spanning window drew the app last.
+                let ticked = cx.update(|window, cx| this.update(cx, |this, cx| {
+                    this.tick(window, cx);
+                    this.poll_interval()
+                }));
+                let Ok(Ok(next)) = ticked else { break };
+                interval = next;
             }
         }));
+        // The key-ups go to whichever window has the keyboard, so let go of the keys on leaving.
+        cx.observe_window_activation(window, |a, window, _| {
+            if !window.is_window_active() {
+                a.release_keys();
+            }
+        })
+        .detach();
         // Closing the main window while spanning ends that connection, which closes the
         // full-screen windows on the other monitors too.
         let this = cx.entity().downgrade();
@@ -472,6 +540,7 @@ impl App {
                 tiles: vec![],
                 seen_version: 0,
                 seen_mon: None,
+                tile_eligible: false,
                 last_build: Instant::now(),
                 ever_connected: false,
                 shot_at: None,
@@ -507,7 +576,7 @@ impl App {
     fn begin_login(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.store.get(id).cloned() else { return };
         if !conn.proto.is_implemented() {
-            self.start_connect(id);
+            self.start_connect(id, cx);
             return;
         }
         let saved = if conn.credentials == model::CredentialMode::Vault {
@@ -526,7 +595,7 @@ impl App {
                 if let Some(s) = self.sessions.get_mut(id) {
                     s.pass = pw;
                 }
-                self.start_connect(id);
+                self.start_connect(id, cx);
             }
             None => self.show_password(id, None, window, cx),
         }
@@ -545,12 +614,13 @@ impl App {
         }
     }
 
-    fn start_connect(&mut self, id: &str) {
+    fn start_connect(&mut self, id: &str, cx: &gpui::App) {
         let conn = match self.store.get(id) {
             Some(c) => c.clone(),
             None => return,
          };
         let size = self.requested_size(&conn);
+        (self.local_display_ids, self.local_displays) = local_displays(cx).into_iter().unzip();
         let displays = self.local_displays.clone();
         let s = match self.sessions.get_mut(id) {
             Some(s) => s,
@@ -558,6 +628,10 @@ impl App {
         };
         s.handle = None;
         s.retry_at = None;
+        s.seen_version = 0;
+        s.seen_stream2 = 0;
+        s.seen_mon = None;
+        s.tile_eligible = false;
         if !conn.proto.is_implemented() {
             s.status = Status::Failed(format!("{} connections are not supported in this build.", conn.proto.label()));
             return;
@@ -607,10 +681,16 @@ impl App {
         };
         
         for fb in std::iter::once(&handle.fb).chain(handle.fb2.as_ref()) {
-            fb.lock().unwrap().wake = Some(self.wake.clone());
+            let mut fb = fb.lock().unwrap();
+            fb.wake = Some(self.wake.clone());
+            if matches!(conn.proto, Proto::Vnc | Proto::Rdp) {
+                fb.dirty = Some(Vec::new());
+            }
         }
         s.remote_mods = [false; 4];
         s.handle = Some(handle);
+        // Leave the idle wait even if the worker already reported a frame or an error.
+        let _ = self.wake.try_send(());
     }
 
     pub fn close_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -626,7 +706,7 @@ impl App {
     fn release_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut s) = self.sessions.remove(id) {
             for t in s.tiles.drain(..).chain(s.streams.iter_mut().filter_map(Option::take)) {
-                cx.drop_image(t.image, Some(window));
+                t.image.for_each(|image| cx.drop_image(image.clone(), Some(window)));
             }
             // Dropping the handle shuts the socket.
         }
@@ -636,8 +716,28 @@ impl App {
         if let Some(s) = self.sessions.get_mut(id) {
             s.attempts = 0;
         }
-        self.start_connect(id);
+        self.start_connect(id, cx);
         cx.notify();
+    }
+
+    pub(crate) fn trace_screen_frame(&self, window: &Window) {
+        let Some(s) = self.active_session().filter(|s| s.status == Status::Connected && !s.tiles.is_empty()) else { return };
+        let Some(h) = &s.handle else { return };
+        for (stream, fb) in std::iter::once(&h.fb).chain(h.fb2.as_ref()).enumerate() {
+            if s.streams[0].is_some() && !s.tiles.iter().any(|tile| tile.monitor == stream) {
+                continue;
+            }
+            let version = if stream == 0 { s.seen_version } else { s.seen_stream2 };
+            let scheduled = fb.lock().unwrap().timing.as_mut().is_some_and(|timing| timing.schedule(version));
+            if scheduled {
+                let fb = fb.clone();
+                window.on_next_frame(move |_, _| {
+                    if let Some(timing) = fb.lock().unwrap().timing.as_mut() {
+                        timing.presented(version, "first_desktop_frame_proxy");
+                    }
+                });
+            }
+        }
     }
 
     pub fn active_session(&self) -> Option<&Session> {
@@ -673,30 +773,45 @@ impl App {
         }
     }
 
+    fn poll_interval(&self) -> Duration {
+        if self.discover.is_some() || self.sessions.values().any(|s| s.handle.is_some() || s.retry_at.is_some()) {
+            SESSION_POLL
+        } else {
+            IDLE_POLL
+        }
+    }
+
     pub(crate) fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Command went down and SeeMyMac lost the focus (Cmd+Tab on a Mac): its release, if it
-        // arrives at all, is not a tap meant for the remote.
-        if self.lone_super && cx.active_window().is_none() {
-            self.lone_super = false;
-        }
-        self.sync_clipboard(window, cx);
-        self.periodic_update_check(cx);
-        if self.poll_update(window, cx) {
-            cx.notify();
-        }
-        if self.discover.as_mut().map_or(false, |d| d.poll()) {
-            cx.notify();
-        }
-        // Zoomed in with the pointer against a window edge: keep scrolling that way.
-        if self.edge != (0.0, 0.0) && self.st.view == View::Idle {
-            const SPEED: f32 = 18.0; // pixels per tick (about 33 ms)
-            if let Some((mon, area)) = self.last_target {
-                if self.pan_by_at(mon, area, self.edge.0 * SPEED, self.edge.1 * SPEED) {
-                    cx.notify();
+        self.poll_sessions(window, cx, false);
+    }
+
+    fn poll_sessions(&mut self, window: &mut Window, cx: &mut Context<Self>, at_refresh: bool) {
+        if !at_refresh {
+            // Command went down and SeeMyMac lost the focus (Cmd+Tab on a Mac): its release, if it
+            // arrives at all, is not a tap meant for the remote.
+            if self.lone_super && cx.active_window().is_none() {
+                self.lone_super = false;
+            }
+            self.sync_clipboard(window, cx);
+            self.periodic_update_check(cx);
+            if self.poll_update(window, cx) {
+                cx.notify();
+            }
+            if self.discover.as_mut().map_or(false, |d| d.poll()) {
+                cx.notify();
+            }
+            // Zoomed in with the pointer against a window edge: keep scrolling that way.
+            if self.edge != (0.0, 0.0) && self.st.view == View::Idle {
+                const SPEED: f32 = 18.0; // pixels per tick (about 33 ms)
+                if let Some((mon, area)) = self.last_target {
+                    if self.pan_by_at(mon, area, self.edge.0 * SPEED, self.edge.1 * SPEED) {
+                        cx.notify();
+                    }
                 }
             }
+            (self.local_display_ids, self.local_displays) = local_displays(cx).into_iter().unzip();
         }
-        (self.local_display_ids, self.local_displays) = local_displays(cx).into_iter().unzip();
+        let mut needs_frame = false;
         let mut changed = false;
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         let mut prompt: Option<(String, String)> = None;
@@ -706,98 +821,104 @@ impl App {
             let conn = self.store.get(&id).cloned();
             let Some(s) = self.sessions.get_mut(&id) else { continue };
 
-            // Network events.
-            let mut events = vec![];
-            if let Some(h) = &s.handle {
-                while let Ok(e) = h.events.try_recv() {
-                    events.push(e);
-                }
+            if at_refresh && !active {
+                continue;
             }
-            for e in events {
-                changed = true;
-                match e {
-                    Event::Stage(t) => s.stage = t,
-                    Event::Connected { width, height, .. } => {
-                        s.status = Status::Connected;
-                        s.attempts = 0;
-                        s.ever_connected = true;
-                        s.shot_at = self.settings.save_screenshots.then(|| Instant::now() + SHOT_DELAY);
-                        s.size = (width, height);
-                        // A 5K/6K screen decodes slowly in software (input feels laggy):
-                        // offer the virtual display once, for after logging in.
-                        let halved = s.handle.as_ref().map_or(false, |h| h.fb.lock().unwrap().halved);
-                        if halved && !s.virtual_offered {
-                            s.virtual_offered = true;
-                            s.big_screen = true;
-                            s.virtual_pending = Some(s.virtual_size);
+            if !at_refresh {
+                // Network events.
+                let mut events = vec![];
+                if let Some(h) = &s.handle {
+                    while let Ok(e) = h.events.try_recv() {
+                        events.push(e);
+                    }
+                }
+                for e in events {
+                    changed = true;
+                    match e {
+                        Event::Stage(t) => s.stage = t,
+                        Event::Connected { width, height, .. } => {
+                            s.status = Status::Connected;
+                            s.attempts = 0;
+                            s.ever_connected = true;
+                            s.shot_at = self.settings.save_screenshots.then(|| Instant::now() + SHOT_DELAY);
+                            s.size = (width, height);
+                            // A 5K/6K screen decodes slowly in software (input feels laggy):
+                            // offer the virtual display once, for after logging in.
+                            let halved = s.handle.as_ref().map_or(false, |h| h.fb.lock().unwrap().halved);
+                            if halved && !s.virtual_offered {
+                                s.virtual_offered = true;
+                                s.big_screen = true;
+                                s.virtual_pending = Some(s.virtual_size);
+                            }
                         }
-                    }
-                    Event::ServerClipboard(text) => {
-                        if conn.as_ref().map_or(true, |c| c.local.clipboard) {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                            s.clip_synced = Some(text);
+                        Event::ServerClipboard(text) => {
+                            if conn.as_ref().map_or(true, |c| c.local.clipboard) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                s.clip_synced = Some(text);
+                            }
                         }
-                    }
-                    Event::ServerFiles(paths) => {
-                        // Not while a copy is running: its notice is more useful.
-                        if !s.file_note.as_ref().map_or(false, |n| n.until.is_none()) {
-                            let first = paths[0].rsplit('/').next().unwrap_or(&paths[0]).to_string();
-                            let text = if paths.len() == 1 { format!("Copied on the Mac: {first}") } else { format!("Copied on the Mac: {first} and {} more", paths.len() - 1) };
-                            s.file_note = Some(FileNote { text, error: false, until: Some(Instant::now() + Duration::from_secs(20)), reveal: None, fetch: paths.clone() });
+                        Event::ServerFiles(paths) => {
+                            // Not while a copy is running: its notice is more useful.
+                            if !s.file_note.as_ref().map_or(false, |n| n.until.is_none()) {
+                                let first = paths[0].rsplit('/').next().unwrap_or(&paths[0]).to_string();
+                                let text = if paths.len() == 1 { format!("Copied on the Mac: {first}") } else { format!("Copied on the Mac: {first} and {} more", paths.len() - 1) };
+                                s.file_note = Some(FileNote { text, error: false, until: Some(Instant::now() + Duration::from_secs(20)), reveal: None, fetch: paths.clone() });
+                            }
+                            s.mac_files = paths;
                         }
-                        s.mac_files = paths;
-                    }
-                    Event::FileCopy(p) => {
-                        use crate::hp::filecopy::Progress;
-                        let fade = |secs| Some(Instant::now() + Duration::from_secs(secs));
-                        s.file_note = Some(match p {
-                            Progress::Receiving { name, got, total } if total > 0 => FileNote { text: format!("Receiving {name}… {}%", got.min(total) * 100 / total), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Receiving { name, .. } => FileNote { text: format!("Receiving {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Received { saved } => FileNote { text: format!("Saved to {}", saved.display()), error: false, until: fade(15), reveal: Some(saved), fetch: vec![] },
-                            Progress::Sending { name, sent, total } if total > 0 => FileNote { text: format!("Sending {name}… {}%", (sent.min(total) * 100 / total)), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Sending { name, .. } => FileNote { text: format!("Sending {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
-                            Progress::Done { name } => FileNote { text: format!("Copied {name} to the Mac’s Desktop"), error: false, until: fade(4), reveal: None, fetch: vec![] },
-                            Progress::Failed { name, reason } => FileNote { text: format!("Could not copy {name}. {reason}"), error: true, until: fade(10), reveal: None, fetch: vec![] },
-                        });
-                    }
-                    Event::SessionEnded(reason) => {
-                        s.handle = None;
-                        s.retry_at = None;
-                        s.status = Status::Failed(reason);
-                    }
-                    Event::Disconnected(reason) => {
-                        s.handle = None;
-                        let reason = reason.unwrap_or_else(|| "The remote computer closed the connection.".into());
-                        if rfb::wants_login(&reason) {
-                            s.status = Status::Failed(reason.clone());
-                            prompt = Some((id.clone(), reason));
-                        } else if s.ever_connected && conn.as_ref().map_or(false, |c| c.reconnect) && s.attempts < self.settings.max_reconnects {
-                            s.attempts += 1;
-                            s.status = Status::Reconnecting;
-                            s.retry_at = Some(Instant::now() + Duration::from_secs(2 * s.attempts as u64));
-                        } else {
+                        Event::FileCopy(p) => {
+                            use crate::hp::filecopy::Progress;
+                            let fade = |secs| Some(Instant::now() + Duration::from_secs(secs));
+                            s.file_note = Some(match p {
+                                Progress::Receiving { name, got, total } if total > 0 => FileNote { text: format!("Receiving {name}… {}%", got.min(total) * 100 / total), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Receiving { name, .. } => FileNote { text: format!("Receiving {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Received { saved } => FileNote { text: format!("Saved to {}", saved.display()), error: false, until: fade(15), reveal: Some(saved), fetch: vec![] },
+                                Progress::Sending { name, sent, total } if total > 0 => FileNote { text: format!("Sending {name}… {}%", (sent.min(total) * 100 / total)), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Sending { name, .. } => FileNote { text: format!("Sending {name}…"), error: false, until: None, reveal: None, fetch: vec![] },
+                                Progress::Done { name } => FileNote { text: format!("Copied {name} to the Mac’s Desktop"), error: false, until: fade(4), reveal: None, fetch: vec![] },
+                                Progress::Failed { name, reason } => FileNote { text: format!("Could not copy {name}. {reason}"), error: true, until: fade(10), reveal: None, fetch: vec![] },
+                            });
+                        }
+                        Event::SessionEnded(reason) => {
+                            s.handle = None;
+                            s.retry_at = None;
                             s.status = Status::Failed(reason);
                         }
+                        Event::Disconnected(reason) => {
+                            s.handle = None;
+                            let reason = reason.unwrap_or_else(|| "The remote computer closed the connection.".into());
+                            if rfb::wants_login(&reason) {
+                                s.status = Status::Failed(reason.clone());
+                                prompt = Some((id.clone(), reason));
+                            } else if s.ever_connected && conn.as_ref().map_or(false, |c| c.reconnect) && s.attempts < self.settings.max_reconnects {
+                                s.attempts += 1;
+                                s.status = Status::Reconnecting;
+                                s.retry_at = Some(Instant::now() + Duration::from_secs(2 * s.attempts as u64));
+                            } else {
+                                s.status = Status::Failed(reason);
+                            }
+                        }
                     }
                 }
-            }
 
-            if s.file_note.as_ref().map_or(false, |n| n.until.map_or(false, |t| Instant::now() >= t)) {
-                s.file_note = None;
-                changed = true;
-            }
-
-            if matches!(s.status, Status::Connecting | Status::Reconnecting) || (s.status == Status::Connected && s.tiles.is_empty()) {
-                if s.started.elapsed().as_millis() % 1000 < 40 {
-                    changed = true; // keeps the elapsed-seconds counter moving
+                if s.file_note.as_ref().map_or(false, |n| n.until.map_or(false, |t| Instant::now() >= t)) {
+                    s.file_note = None;
+                    changed = true;
                 }
-            }
 
-            // Scheduled reconnect.
-            if s.retry_at.map_or(false, |t| Instant::now() >= t) {
-                self.start_connect(&id);
-                changed = true;
-                continue;
+                if matches!(s.status, Status::Connecting | Status::Reconnecting) || (s.status == Status::Connected && s.tiles.is_empty()) {
+                    if s.started.elapsed().as_millis() % 1000 < 40 {
+                        changed = true; // keeps the elapsed-seconds counter moving
+                    }
+                }
+
+                // Scheduled reconnect.
+                if s.retry_at.map_or(false, |t| Instant::now() >= t) {
+                    self.start_connect(&id, cx);
+                    changed = true;
+                    continue;
+                }
+
             }
 
             // Refresh images from the framebuffer.
@@ -807,7 +928,7 @@ impl App {
                 continue;
             }
             // RDP "match window": the remote desktop follows the window's size.
-            if active && conn.as_ref().map_or(false, |c| c.proto == Proto::Rdp && c.resolution == model::Resolution::MatchWindow && !c.span_monitors) {
+            if !at_refresh && active && conn.as_ref().map_or(false, |c| c.proto == Proto::Rdp && c.resolution == model::Resolution::MatchWindow && !c.span_monitors) {
                 let a = self.area.get();
                 let (aw, ah) = (f32::from(a.size.width) as u32 & !1, f32::from(a.size.height) as u32 & !1);
                 if aw >= 640 && ah >= 360 && (aw, ah) != s.virtual_size {
@@ -815,10 +936,14 @@ impl App {
                     h.send(Input::UseVirtualDisplay { width: aw, height: ah });
                 }
             }
+            let paced = self.pace_presentation && active;
             let due = active || s.last_build.elapsed() > Duration::from_secs(1);
             let layout = conn.as_ref().map_or(vec![], |c| c.display_layout.clone());
-            let (version, monitors, displays) = {
+            let (version, monitors, displays, whole_frames) = {
                 let mut f = h.fb.lock().unwrap();
+                if paced && f.update_in_progress {
+                    continue;
+                }
                 // Plain VNC to a Mac: no monitor list, so use the layout learnt over HP
                 // when it tiles exactly this desktop.
                 if f.displays.is_empty() && f.screens.is_empty() {
@@ -837,7 +962,7 @@ impl App {
                 } else {
                     1 + (s.on_virtual && h.fb2.as_ref().map_or(false, |f2| f2.lock().unwrap().version > 0)) as u32
                 };
-                (f.version, n, f.displays.clone())
+                (f.version, n, f.displays.clone(), f.whole_frames)
             };
             // Remember the Mac's physical display layout for plain VNC sessions.
             if !s.on_virtual && displays.len() > 1 {
@@ -873,49 +998,119 @@ impl App {
                 changed = true;
             }
             let eff_mon = if span { Mon::All } else if active { mon } else { Mon::One };
+            let area = self.area.get();
+            let tiled_at = |(w, h): (u32, u32)| {
+                if !active || span || self.st.view == View::Switcher {
+                    return false;
+                }
+                let mut picture = geometry::image_rect_pan(area.size.width.into(), area.size.height.into(),
+                    w as f32, h as f32, s.scaling, s.pan);
+                picture.x += f32::from(area.origin.x);
+                picture.y += f32::from(area.origin.y);
+                desktop_tiles::device_aligned(picture, window.scale_factor(), (w, h))
+            };
+            let eligible = if let [tile] = s.tiles.as_slice() { tiled_at(tile.size) } else { false };
             let mut retired = vec![];
-            if !displays.is_empty() || h.fb2.is_some() || version > 0 && h.fb.lock().unwrap().whole_frames {
+            let whole_picture = !displays.is_empty() || h.fb2.is_some() || (version > 0 && whole_frames);
+            let picture_changed = version != s.seen_version || s.seen_mon != Some(eff_mon)
+                || s.tiles.is_empty() || eligible != s.tile_eligible;
+            if paced && !at_refresh {
+                let secondary_changed = h.fb2.as_ref().is_some_and(|fb| fb.lock().unwrap().version != s.seen_stream2);
+                let primary_changed = if whole_picture {
+                    version != s.seen_version || s.seen_mon != Some(eff_mon)
+                } else {
+                    picture_changed
+                };
+                needs_frame |= primary_changed || secondary_changed;
+            } else if whole_picture {
                 // The handle is lent out so the refresh can update the session too.
                 if let Some(h) = s.handle.take() {
                     changed |= hp_refresh(s, &h, due, eff_mon, self.last_input, &mut retired);
-                    s.remote_mods = [false; 4];
                     s.handle = Some(h);
                 }
-            } else if due && (version != s.seen_version || s.seen_mon != Some(eff_mon) || s.tiles.is_empty()) {
+            } else if due && picture_changed {
                 let t0 = Instant::now();
-                let arrived;
-                let tiles = {
-                    let f = h.fb.lock().unwrap();
-                    arrived = f.published;
-                    s.size = (f.width, f.height);
-                    let n = f.screens.len();
-                    let rects: Vec<(usize, geometry_screen::Screen)> = match (eff_mon, n) {
-                        (Mon::All, n) if n > 1 => (0..n).map(|i| (i, f.monitor_rect(i))).collect(),
-                        (Mon::Two, n) if n > 1 => vec![(1, f.monitor_rect(1))],
-                        (_, n) if n > 1 => vec![(0, f.monitor_rect(0))],
-                        _ => vec![(0, f.monitor_rect(usize::MAX))],
-                    };
-                    s.offset = rects.first().map_or((0, 0), |(_, r)| (r.x as u16, r.y as u16));
-                    s.origins = rects.iter().map(|(m, r)| (*m, r.x as u16, r.y as u16)).collect();
-                    if f.bgra.len() < (f.width * f.height * 4) as usize {
-                        vec![] // nothing received yet
-                    } else {
-                        rects
-                            .into_iter()
-                            .filter_map(|(monitor, r)| make_image(r.w, r.h, f.crop(r)).map(|image| Tile { image, size: (r.w, r.h), monitor, resolution: (r.w, r.h) }))
-                            .collect::<Vec<_>>()
+                let trace = crate::session_timing::enabled();
+                let (staged, size, origins, copied_version, arrived, bytes, tiled) = {
+                    let mut f = h.fb.lock().unwrap();
+                    // A new VNC update may have started after the metadata read.
+                    if paced && f.update_in_progress {
+                        continue;
                     }
+                    let acquired = trace.then(Instant::now);
+                    let n = f.screens.len();
+                    let rects: SmallVec<[(usize, rfb::Screen); 2]> = match (eff_mon, n) {
+                        (Mon::All, n) if n > 1 => (0..n).map(|i| (i, f.monitor_rect(i))).collect(),
+                        (Mon::Two, n) if n > 1 => smallvec::smallvec![(1, f.monitor_rect(1))],
+                        (_, n) if n > 1 => smallvec::smallvec![(0, f.monitor_rect(0))],
+                        _ => smallvec::smallvec![(0, f.monitor_rect(usize::MAX))],
+                    };
+                    let size = (f.width, f.height);
+                    let origins: Vec<_> = rects.iter().map(|(m, r)| (*m, r.x as u16, r.y as u16)).collect();
+                    let damage = if s.seen_mon == Some(eff_mon) && s.size == size && s.origins == origins {
+                        f.dirty_since(s.seen_version)
+                    } else {
+                        None
+                    };
+                    let tiled = if let [(_, r)] = rects.as_slice() { tiled_at((r.w, r.h)) } else { false };
+                    let Some((staged, bytes)) = stage_monitors(&f, &rects, &s.tiles, damage, tiled) else {
+                        // Retry from the authoritative pixels. Keep the old images and pending damage.
+                        s.seen_mon = None;
+                        continue;
+                    };
+                    // Later writes start a fresh damage interval while images are built.
+                    f.clear_dirty();
+                    if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
+                        timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
+                    }
+                    (staged, size, origins, f.version, f.published, bytes, tiled)
                 };
-                retired.extend(std::mem::replace(&mut s.tiles, tiles).into_iter().map(|t| t.image));
+                let Some(tiles) = staged.into_iter().map(MonitorPixels::into_tile).collect::<Option<Vec<_>>>() else {
+                    // The consumed snapshot could not be displayed. Rebuild from current pixels.
+                    s.seen_mon = None;
+                    continue;
+                };
+                if trace && bytes > 0 {
+                    if let Some(timing) = h.fb.lock().unwrap().timing.as_mut() {
+                        timing.handoff(copied_version, arrived);
+                    }
+                }
+                s.size = size;
+                s.offset = origins.first().map_or((0, 0), |&(_, x, y)| (x, y));
+                s.origins = origins;
+                let mut live = HashSet::new();
+                for tile in &tiles {
+                    tile.image.for_each(|image| { live.insert(image.id); });
+                }
+                for old in std::mem::replace(&mut s.tiles, tiles) {
+                    old.image.for_each(|image| {
+                        if !live.contains(&image.id) {
+                            retired.push(image.clone());
+                        }
+                    });
+                }
                 if let (Some(a), Some(i)) = (arrived, self.last_input) {
                     if i.elapsed() < Duration::from_secs(1) {
                         log::debug!("UI: picture ready to draw {} ms after it arrived (copy took {} ms)", a.elapsed().as_millis(), t0.elapsed().as_millis());
                     }
                 }
-                s.seen_version = version;
+                s.seen_version = copied_version;
                 s.seen_mon = Some(eff_mon);
+                s.tile_eligible = tiled;
                 s.last_build = Instant::now();
-                changed = true;
+                changed |= bytes > 0;
+            }
+            if crate::session_timing::enabled() {
+                if let Some(h) = &s.handle {
+                    for fb in std::iter::once(&h.fb).chain(h.fb2.as_ref()) {
+                        let mut f = fb.lock().unwrap();
+                        let decode_ms = f.timing_decode_ms();
+                        if let Some(timing) = f.timing.as_mut() {
+                            let published = timing.report(decode_ms, None);
+                            changed |= published && active && self.show_session_stats && self.st.view == View::Idle;
+                        }
+                    }
+                }
             }
             for image in retired {
                 cx.drop_image(image, Some(window));
@@ -936,6 +1131,16 @@ impl App {
         }
         for image in self.shots.take_retired() {
             cx.drop_image(image, Some(window));
+        }
+        if needs_frame && !self.frame_pending {
+            self.frame_pending = true;
+            let app = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| {
+                let _ = app.update(cx, |app, cx| {
+                    app.frame_pending = false;
+                    app.poll_sessions(window, cx, true);
+                });
+            });
         }
         if layout_learnt {
             self.persist();
@@ -1010,7 +1215,7 @@ impl App {
             s.pass = p.pass;
             s.attempts = 0;
         }
-        self.start_connect(&p.conn_id);
+        self.start_connect(&p.conn_id, cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1301,6 +1506,7 @@ impl App {
         }
         self.pick = None;
         self.discover = Some((self.discover_start)());
+        let _ = self.wake.try_send(());
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1432,13 +1638,17 @@ impl App {
 
     /// Whether SeeMyMac looks for updates by itself.
     fn auto_updates_on(&self) -> bool {
-        self.settings.check_updates
+        !crate::update::MANAGED_BY_STORE && self.settings.check_updates
     }
 
     /// At start-up: look for an update quietly, when the setting allows.
     pub fn auto_update_check(&mut self, cx: &mut Context<Self>) {
         if self.auto_updates_on() {
+            let kickoff = self.launch_start.map(|_| Instant::now());
             self.quiet_update_check(cx);
+            if let Some(start) = kickoff {
+                Self::trace_launch(start.elapsed(), "update_kickoff_duration");
+            }
         }
     }
 
@@ -1457,13 +1667,18 @@ impl App {
 
     fn quiet_update_check(&mut self, cx: &mut Context<Self>) {
         self.settings.last_update_check = unix_now();
-        self.save_settings();
+        if let Err(error) = self.settings.save_update_check_time() {
+            log::error!("could not save automatic update check time: {error}");
+        }
         self.start_update_check(false, cx);
     }
 
     /// Check for a newer release on a background thread. `manual`: the user asked, so
     /// the answer is always shown; otherwise only a newer version is mentioned.
     pub fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if crate::update::MANAGED_BY_STORE {
+            return;
+        }
         if matches!(self.update, UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing) {
             return;
         }
@@ -1929,8 +2144,28 @@ impl App {
         log::debug!("key up: {} ({} keys held)", if ev.keystroke.key.chars().count() == 1 { "character key" } else { ev.keystroke.key.as_str() }, self.held_keys.len());
         if let Some(sym) = self.held_keys.remove(&ev.keystroke.key) {
             self.send(Input::Key { keysym: sym, down: false });
+        } else {
+            self.release_renamed_keys(&ev.keystroke.key);
         }
         self.sync_modifiers(ev.keystroke.modifiers);
+    }
+
+    /// `key` was released or repeated, but was never pressed under that name. A key other than
+    /// a-z is named after the character it types, so pressing or letting go of Shift while it is
+    /// down renames it ("!" is released as "1"). Which held key it was depends on the keyboard
+    /// layout, so all that can be renamed are released. A character left down is not harmless:
+    /// GNOME's Remote Desktop keeps Shift pressed for as long as a "!" is.
+    fn release_renamed_keys(&mut self, key: &str) {
+        let renamable = |k: &str| k.chars().count() == 1 && !k.chars().all(|c| c.is_ascii_lowercase());
+        if !renamable(key) {
+            return;
+        }
+        let renamed: Vec<String> = self.held_keys.keys().filter(|k| renamable(k)).cloned().collect();
+        for k in renamed {
+            if let Some(keysym) = self.held_keys.remove(&k) {
+                self.send(Input::Key { keysym, down: false });
+            }
+        }
     }
 
     fn forward_key(&mut self, ev: &KeyDownEvent, _from_shortcut: bool) {
@@ -1945,6 +2180,12 @@ impl App {
         log::debug!("key down: {} (key_char {}, repeat {})", if k.key.chars().count() == 1 { "character key" } else { k.key.as_str() }, if k.key_char.is_some() { "present" } else { "none" }, ev.is_held);
         if let Some(sym) = sym {
             self.last_input = Some(Instant::now());
+            // A repeat types another character once Shift changes: let go of the first one.
+            match self.held_keys.remove(&k.key) {
+                Some(old) if old != sym => self.send(Input::Key { keysym: old, down: false }),
+                None if ev.is_held => self.release_renamed_keys(&k.key),
+                _ => {}
+            }
             self.send(Input::Key { keysym: sym, down: true });
             // macOS sends no key-up for a key pressed while Command is held, so release it
             // now or the remote sees it stuck down (Cmd+C sent to Windows as Ctrl+C, say).
@@ -2009,6 +2250,17 @@ impl App {
         }
     }
 
+    /// Let go of every key and modifier held on the remote: a window lost the keyboard, so
+    /// their releases will not arrive here.
+    pub fn release_keys(&mut self) {
+        for (_, keysym) in std::mem::take(&mut self.held_keys) {
+            self.send(Input::Key { keysym, down: false });
+        }
+        self.local_mods = Modifiers::default();
+        self.lone_super = false;
+        self.sync_modifiers(Modifiers::default());
+    }
+
     fn sync_modifiers(&mut self, modifiers: Modifiers) {
         let windows = self.active_conn().map_or(false, |c| c.proto == Proto::Rdp);
         let (ctrl, cmd) = self.settings.remote_modifiers(modifiers.control, modifiers.platform, windows);
@@ -2048,7 +2300,11 @@ impl App {
     }
 
     /// Open the folder holding a fetched item in the desktop's file manager.
-    pub fn show_in_folder(&mut self, path: &std::path::Path) {
+    pub fn show_in_folder(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if crate::settings::APP_SANDBOX {
+            cx.reveal_path(path); // through NSWorkspace, without starting another program
+            return;
+        }
         let dir = path.parent().unwrap_or(path);
         let opener = if cfg!(target_os = "windows") { "explorer.exe" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         if let Err(e) = std::process::Command::new(opener).arg(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
@@ -2265,7 +2521,7 @@ impl App {
         }
         let s = self.active_session()?;
         let t = s.tiles.iter().find(|t| t.monitor == m)?;
-        Some((t.image.clone(), t.size, s.scaling, s.span_pans.get(m).copied().unwrap_or_default()))
+        Some((t.image.full(), t.size, s.scaling, s.span_pans.get(m).copied().unwrap_or_default()))
     }
 
     /// Closing any window of "Span all local monitors" (the main one or one on another
@@ -2445,6 +2701,9 @@ impl App {
     }
 }
 
+const SESSION_POLL: Duration = Duration::from_millis(33);
+const IDLE_POLL: Duration = Duration::from_millis(250);
+
 /// Apple HP picture refresh. Each video stream's picture is one whole display:
 /// take it from its framebuffer (no copy) and keep it as that stream's latest
 /// picture. With two virtual displays there are two streams, shown as monitors 1
@@ -2482,8 +2741,9 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
     if due {
         for (stream, fb) in std::iter::once(&h.fb).chain(h.fb2.as_ref()).enumerate() {
             let t0 = Instant::now();
-            let (frame, arrived) = {
+            let (bgra, size, resolution, version, arrived, traced) = {
                 let mut f = fb.lock().unwrap();
+                let acquired = f.timing.as_ref().map(|_| Instant::now());
                 let seen = if stream == 0 { &mut s.seen_version } else { &mut s.seen_stream2 };
                 if f.version == *seen {
                     continue;
@@ -2492,15 +2752,28 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
                 let (w, ht) = (f.width, f.height);
                 let bgra = if f.whole_frames { std::mem::take(&mut f.bgra) } else { f.crop(f.monitor_rect(usize::MAX)) };
                 let resolution = f.displays.iter().find(|d| Some(d.id) == f.showing).map_or((w, ht), |d| (d.width, d.height));
-                let ok = w > 0 && bgra.len() == (w * ht * 4) as usize;
-                (ok.then(|| make_image(w, ht, bgra).map(|image| Tile { image, size: (w, ht), monitor: stream, resolution })).flatten(), f.published)
+                let bytes = if f.whole_frames { 0 } else { bgra.len() };
+                if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
+                    timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
+                }
+                (bgra, (w, ht), resolution, f.version, f.published, acquired.is_some())
             };
-            let Some(tile) = frame else { continue };
+            let (w, ht) = size;
+            if w == 0 || ht == 0 || bgra.len() != w as usize * ht as usize * 4 {
+                continue;
+            }
+            let Some(image) = make_image(w, ht, bgra) else { continue };
+            if traced {
+                if let Some(timing) = fb.lock().unwrap().timing.as_mut() {
+                    timing.handoff(version, arrived);
+                }
+            }
+            let tile = Tile { image: MonitorImage::Full(image), size, monitor: stream, resolution };
             if stream == 0 {
                 s.size = tile.size;
             }
             if let Some(old) = s.streams[stream].replace(tile) {
-                retired.push(old.image);
+                old.image.for_each(|image| retired.push(image.clone()));
             }
             fresh = true;
             if let (Some(a), Some(i)) = (arrived, last_input) {
@@ -2664,6 +2937,53 @@ impl WheelAccum {
             n
         };
         (take(&mut self.x, dx), take(&mut self.y, dy))
+    }
+}
+
+#[cfg(test)]
+mod framebuffer_snapshot_tests {
+    use super::{rfb, stage_monitors};
+
+    #[test]
+    fn staged_pixels_survive_a_concurrent_resize() {
+        use std::sync::{Mutex, mpsc};
+
+        let mut frame = rfb::Framebuffer::default();
+        frame.dirty = Some(Vec::new());
+        frame.resize(8, 4);
+        frame.bgra.fill(42);
+        let shared = Mutex::new(frame);
+        let (staged, resized) = mpsc::channel();
+        let (pixels, old_version) = std::thread::scope(|scope| {
+            let shared = &shared;
+            scope.spawn(move || {
+                resized.recv().unwrap();
+                let mut frame = shared.lock().unwrap();
+                frame.resize(4, 8);
+                frame.bgra.fill(77);
+            });
+            let (pixels, old_version) = {
+                let mut frame = shared.lock().unwrap();
+                let rect = frame.monitor_rect(0);
+                let (pixels, bytes) = stage_monitors(&frame, &[(0, rect)], &[], None, false).unwrap();
+                assert_eq!(bytes, 8 * 4 * 4);
+                frame.clear_dirty();
+                (pixels, frame.version)
+            };
+            staged.send(()).unwrap();
+            // Wait for the writer to finish before constructing the image from the old snapshot.
+            (pixels, old_version)
+        });
+        let image = pixels.into_iter().next().unwrap().into_tile().unwrap();
+        assert_eq!(image.size, (8, 4));
+        assert_eq!(image.image.full().as_bytes(0).unwrap(), &[42; 128]);
+        let frame = shared.lock().unwrap();
+        assert_eq!(frame.version, old_version + 1);
+        assert_eq!(frame.dirty_since(old_version), Some([frame.monitor_rect(0)].as_slice()));
+        let (pixels, _) = stage_monitors(&frame, &[(0, frame.monitor_rect(0))], &[image], None, false).unwrap();
+        let image = pixels.into_iter().next().unwrap().into_tile().unwrap();
+        assert_eq!(image.size, (4, 8));
+        assert_eq!(image.image.full().as_bytes(0).unwrap(), &[77; 128]);
     }
 }
 

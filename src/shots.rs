@@ -2,7 +2,7 @@
 //! shown in the boxes view while that computer is not connected. They are kept beside
 //! settings.json, one PNG per connection.
 
-use crate::app::make_image;
+use crate::desktop_tiles::{make_image, MonitorImage};
 use gpui::RenderImage;
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -45,10 +45,10 @@ impl Shots {
     }
 
     /// Shrink and compress `picture` on another thread; `take_ready` hands over the result.
-    pub fn capture(&self, id: &str, picture: Arc<RenderImage>) {
+    pub(crate) fn capture(&self, id: &str, picture: MonitorImage) {
         let (id, tx) = (id.to_string(), self.tx.clone());
         std::thread::spawn(move || {
-            if let Some(png) = encode(&picture) {
+            if let Some(png) = encode(&picture.full()) {
                 let _ = tx.send((id, png));
             }
         });

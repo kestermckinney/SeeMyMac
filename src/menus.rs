@@ -31,6 +31,7 @@ actions!(
         UseVirtualDisplay,
         TogglePin,
         ToggleToolbar,
+        ToggleSessionStats,
         ToggleFullScreen,
         Minimize,
         Zoom,
@@ -135,6 +136,7 @@ pub fn install(main: WindowHandle<App>, cx: &mut gpui::App) {
         app.settings.show_toolbar = !app.settings.show_toolbar;
         app.save_settings();
     });
+    on(main, cx, |_: &ToggleSessionStats, app, _, _| app.show_session_stats = !app.show_session_stats);
     on(main, cx, |_: &ToggleFullScreen, app, w, cx| app.toggle_full(w, cx));
     on(main, cx, |_: &Minimize, _, w, _| w.minimize_window());
     on(main, cx, |_: &Zoom, _, w, _| w.zoom_window());
@@ -178,7 +180,7 @@ fn signature(app: &App) -> String {
     let session = app.active_session();
     let _ = write!(
         s,
-        "a{:?}|{}|{}|{}|{:?}|{}|{:?}|{}",
+        "a{:?}|{}|{}|{}|{:?}|{}|{:?}|{}|{}",
         app.st.active,
         app.st.pinned,
         app.st.full,
@@ -187,6 +189,7 @@ fn signature(app: &App) -> String {
         session.map_or(1, |s| s.monitors),
         app.st.active.as_deref().map(|a| app.st.monitor(a)),
         session.map_or(false, |s| s.virtual_pending.is_some()),
+        app.show_session_stats,
     );
     s
 }
@@ -229,6 +232,7 @@ fn build(app: &App) -> Vec<Menu> {
         session_items.push(MenuItem::separator());
         session_items.push(MenuItem::action("Next Session", NextSession));
         session_items.push(MenuItem::action("Session Switcher", ShowSwitcher));
+        session_items.push(MenuItem::action(mark(app.show_session_stats, "Show Session Stats"), ToggleSessionStats));
         session_items.push(MenuItem::separator());
     }
     if let Some(s) = session {
@@ -257,26 +261,26 @@ fn build(app: &App) -> Vec<Menu> {
 
     let keys = KEY_COMBOS.iter().enumerate().map(|(i, c)| MenuItem::action(c.label, SendKeys { index: i })).collect();
 
+    let mut app_items = vec![MenuItem::action("About SeeMyMac", About)];
+    if !crate::update::MANAGED_BY_STORE {
+        app_items.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+    }
+    app_items.extend([
+        MenuItem::separator(),
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide SeeMyMac", HideApp),
+        MenuItem::action("Hide Others", HideOthers),
+        MenuItem::action("Show All", ShowAll),
+        MenuItem::separator(),
+        MenuItem::action("Quit SeeMyMac", Quit),
+    ]);
+
     vec![
         // macOS names the first menu after the app.
-        Menu {
-            name: "SeeMyMac".into(),
-            items: vec![
-                MenuItem::action("About SeeMyMac", About),
-                MenuItem::action("Check for Updates…", CheckForUpdates),
-                MenuItem::separator(),
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::separator(),
-                MenuItem::os_submenu("Services", SystemMenuType::Services),
-                MenuItem::separator(),
-                MenuItem::action("Hide SeeMyMac", HideApp),
-                MenuItem::action("Hide Others", HideOthers),
-                MenuItem::action("Show All", ShowAll),
-                MenuItem::separator(),
-                MenuItem::action("Quit SeeMyMac", Quit),
-            ],
-            disabled: false,
-        },
+        Menu { name: "SeeMyMac".into(), items: app_items, disabled: false },
         Menu { name: "Connection".into(), items: conn_items, disabled: false },
         // Not "View": AppKit adds its own full-screen item to a menu with that name.
         Menu { name: "Session".into(), items: session_items, disabled: false },

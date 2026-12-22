@@ -29,6 +29,12 @@ pub fn image_rect_pan(area_w: f32, area_h: f32, iw: f32, ih: f32, scaling: Scali
     if iw <= 0.0 || ih <= 0.0 {
         return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
     }
+    // A picture that fits with less than two pixels to spare (a session sized to the window, whose
+    // width RDP rounds down to an even number) is drawn at its own size on whole pixels rather than
+    // stretched by a fraction of a pixel, so it stays sharp and the tiled path can draw it.
+    if scaling == Scaling::Fit && iw <= area_w && ih <= area_h && area_w - iw < 2.0 && area_h - ih < 2.0 {
+        return Rect { x: ((area_w - iw) / 2.0).floor(), y: ((area_h - ih) / 2.0).floor(), w: iw, h: ih };
+    }
     let scale = match scaling {
         Scaling::Fit => (area_w / iw).min(area_h / ih),
         Scaling::Fill => (area_w / iw).max(area_h / ih),
@@ -72,6 +78,17 @@ mod tests {
         assert!((r.w - 1777.78).abs() < 0.1);
         assert!((r.x - (2000.0 - r.w) / 2.0).abs() < 0.01);
         assert_eq!(r.y, 0.0);
+    }
+
+    #[test]
+    fn fit_draws_a_nearly_window_sized_picture_unscaled_on_whole_pixels() {
+        // A 1693x879 window showing the 1692x878 session it asked for.
+        let r = image_rect(1693.0, 879.0, 1692.0, 878.0, Scaling::Fit);
+        assert_eq!((r.x, r.y, r.w, r.h), (0.0, 0.0, 1692.0, 878.0));
+        assert_eq!(to_remote(1693.0, 879.0, 1692, 878, Scaling::Fit, 1691.5, 877.5), Some((1691, 877)));
+        // Two or more pixels to spare, or a picture larger than the area, still scales.
+        assert!((image_rect(1694.0, 879.0, 1692.0, 878.0, Scaling::Fit).w - 1692.0).abs() > 0.5);
+        assert!(image_rect(1690.0, 879.0, 1692.0, 878.0, Scaling::Fit).w < 1692.0);
     }
 
     #[test]

@@ -303,21 +303,26 @@ impl App {
                     .child(form_row("Scaling", self.settings_cycle("s-scale", &Scaling::ALL, st.default_scaling, |p| p.label().to_string(), |s, v| s.default_scaling = v, cx)))
                     .child(self.settings_check("s-virtual", "Use a virtual display for Apple HP", st.default_virtual_display, |s, v| s.default_virtual_display = v, cx))
                     .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(format!("Sessions start on the Mac's own screen. Keep that screen to view existing windows. Use virtual display{} switches to a separate display, which may start with an empty desktop.", Some(st.shortcuts.label(Action::VirtualDisplay)).filter(|l| !l.is_empty()).map(|l| format!(" ({l})")).unwrap_or_default())))
-                    .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Files"))
-                    .child(form_row("Save files from the Mac in", self.text_field("s-download", Field::Download, &st.download_dir, "~/Downloads", false, cx).into_any_element()))
+                    // The App Sandbox always saves to Downloads, so there is nothing to choose.
+                    .when(!crate::settings::APP_SANDBOX, |d| {
+                        d.child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Files"))
+                            .child(form_row("Save files from the Mac in", self.text_field("s-download", Field::Download, &st.download_dir, "~/Downloads", false, cx).into_any_element()))
+                    })
                     .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Toolbar"))
                     .child(form_row("Island opacity", self.island_opacity_slider(cx)))
                     .when(cfg!(target_os = "macos"), |d| {
                         d.child(self.settings_check("s-toolbar", "Show the toolbar in the window", st.show_toolbar, |s, v| s.show_toolbar = v, cx))
                             .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Every command is also in the macOS menu bar. Turn the toolbar off to use only the menu bar; in full screen, move the pointer to the top of the screen to show it."))
                     })
-                    .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Updates"))
-                    .child(self.settings_check("s-updates", "Check for updates automatically", st.check_updates, |s, v| s.check_updates = v, cx))
-                    .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(if cfg!(target_os = "linux") {
-                        "Looks for new GitHub releases and shows a link when a newer version is available. Check for updates under About works either way."
-                    } else {
-                        "Looks for a new version at start-up and every 6 hours, and asks before installing it. Check for updates under About works either way."
-                    }))
+                    .when(!crate::update::MANAGED_BY_STORE, |d| {
+                        d.child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Updates"))
+                            .child(self.settings_check("s-updates", "Check for updates automatically", st.check_updates, |s, v| s.check_updates = v, cx))
+                            .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child(if cfg!(target_os = "linux") {
+                                "Looks for new GitHub releases and shows a link when a newer version is available. Check for updates under About works either way."
+                            } else {
+                                "Looks for a new version at start-up and every 6 hours, and asks before installing it. Check for updates under About works either way."
+                            }))
+                    })
                     .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Connections"))
                     .child(form_row("Save a screenshot after connecting", self.dropdown("s-shots", vec!["Yes".into(), "No".into()], if st.save_screenshots { 0 } else { 1 }, Rc::new(|this, i| this.set_save_screenshots(i == 0)), cx)))
                     .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Shows each computer's last screen in its box. The pictures stay on this computer; choosing No deletes them."))
@@ -514,7 +519,7 @@ impl App {
         let footer = div()
             .flex()
             .w_full()
-            .child(secondary_btn("about-update", if busy { "Checking…" } else { "Check for updates" }).on_click(cx.listener(|this, _, _, cx| this.start_update_check(true, cx))))
+            .when(!crate::update::MANAGED_BY_STORE, |d| d.child(secondary_btn("about-update", if busy { "Checking…" } else { "Check for updates" }).on_click(cx.listener(|this, _, _, cx| this.start_update_check(true, cx)))))
             .child(div().flex_1())
             .child(primary_btn("about-close", "Close").on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
             .into_any_element();

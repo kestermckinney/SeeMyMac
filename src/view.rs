@@ -112,6 +112,17 @@ pub(crate) fn label_text(t: &str) -> Div {
     div().text_color(rgb(MUTED)).text_size(px(12.0)).child(t.to_string())
 }
 
+fn monitor_picture(tile: &crate::app::Tile, rect: geometry::Rect) -> AnyElement {
+    if !tile.image.is_grid() {
+        return img(tile.image.full()).absolute().left(px(rect.x)).top(px(rect.y))
+            .w(px(rect.w)).h(px(rect.h)).object_fit(ObjectFit::Fill).into_any_element();
+    }
+    let image = tile.image.clone();
+    div().absolute().left(px(rect.x)).top(px(rect.y)).w(px(rect.w)).h(px(rect.h))
+        .child(canvas(|_, _, _| (), move |bounds, _, window, _| image.paint(bounds, window)).size_full())
+        .into_any_element()
+}
+
 impl App {
     pub(crate) fn text_field(&self, id: &'static str, field: Field, value: &str, placeholder: &str, masked: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let focused = self.field == field;
@@ -473,6 +484,15 @@ impl App {
             .child(div().flex_1())
             .children(mon_sel)
             .child(div().px(px(8.0)).text_color(rgb(MUTED)).flex_none().child(res))
+            .when(self.active_session().is_some_and(|s| s.status == Status::Connected), |d| {
+                d.child(tool_btn("btn-session-stats", "Stats")
+                    .debug_selector(|| "btn-session-stats".into())
+                    .when(self.show_session_stats, |b| b.text_color(rgb(ACCENT_DARK)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_session_stats = !this.show_session_stats;
+                        cx.notify();
+                    })))
+            })
             .child(tool_btn("btn-switch", "").child(svg().path("ui/switch.svg").size(px(16.0)).text_color(rgb(TEXT))).on_click(cx.listener(|this, _, window, cx| this.toggle_boxes(window, cx))))
             .when(self.active_session().map_or(false, |s| s.status == Status::Connected && s.virtual_pending.is_some()), |d| {
                 d.child(tool_btn("btn-virtual", "Use virtual display").on_click(cx.listener(|this, _, _, cx| this.use_virtual_display(cx))))
@@ -498,6 +518,30 @@ impl App {
                     .child(svg().path(if self.st.full { "ui/fullscreen-exit.svg" } else { "ui/fullscreen.svg" }).size(px(16.0)).text_color(rgb(TEXT)))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
             )
+    }
+
+    fn session_stats(&self, session: &crate::app::Session) -> Option<Div> {
+        let handle = session.handle.as_ref()?;
+        let mut stats = div().absolute().top(px(8.0)).left(px(8.0))
+            .flex().flex_col().gap(px(6.0)).px(px(10.0)).py(px(8.0))
+            .rounded(px(8.0)).bg(rgba(0x0D1117EB)).text_size(px(12.0));
+        for (stream, fb) in std::iter::once(&handle.fb).chain(handle.fb2.as_ref()).enumerate() {
+            let fb = fb.lock().unwrap();
+            if stream > 0 && fb.version == 0 {
+                continue;
+            }
+            let data = fb.timing.as_ref().map_or_else(Default::default, |timing| timing.overlay_data());
+            drop(fb);
+            let lines = data.lines();
+            let heading = if handle.fb2.is_some() { format!("Session stats · Stream {}", stream + 1) } else { "Session stats".into() };
+            stats = stats.child(div().flex().flex_col()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+                .when(!crate::session_timing::enabled(), |d| {
+                    d.child("Set SEEMYMAC_SESSION_TIMING=1 and relaunch to collect timings.")
+                })
+                .children(lines.into_iter().take(6)));
+        }
+        Some(stats)
     }
 
     /// Picker lists opened from the toolbar (scaling and special key combinations).
@@ -541,7 +585,7 @@ impl App {
                 .border_color(if n.error { rgb(0xE5534B) } else { rgb(BORDER) })
                 .text_size(px(12.0))
                 .child(n.text.clone())
-                .children(reveal.map(|p| secondary_btn("file-note-show", "Show in folder").on_click(cx.listener(move |this, _, _, _| this.show_in_folder(&p)))))
+                .children(reveal.map(|p| secondary_btn("file-note-show", "Show in folder").on_click(cx.listener(move |this, _, _, cx| this.show_in_folder(&p, cx)))))
                 .children((!fetch.is_empty()).then(|| primary_btn("file-note-get", "Get").on_click(cx.listener(move |this, _, _, cx| this.fetch_mac_files(fetch.clone(), cx))))),
         )
     }
@@ -702,7 +746,7 @@ impl App {
                     // "Span all local monitors": this window shows the monitor on its own display.
                     let t = s.tiles.iter().find(|t| t.monitor == self.span_main).unwrap_or(&s.tiles[0]);
                     let r = geometry::image_rect_pan(aw, ah, t.size.0 as f32, t.size.1 as f32, s.scaling, s.span_pans.get(t.monitor).copied().unwrap_or_default());
-                    div().size_full().relative().overflow_hidden().bg(rgb(0x000000)).child(img(t.image.clone()).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).object_fit(ObjectFit::Fill)).children(pan_bars(aw, ah, r)).into_any_element()
+                    div().size_full().relative().overflow_hidden().bg(rgb(0x000000)).child(monitor_picture(t, r)).children(pan_bars(aw, ah, r)).into_any_element()
                 } else if mon == Mon::All && s.tiles.len() > 1 {
                     // Monitors side by side at 16:9 on a dark letterbox, each labelled (§5).
                     let n = s.tiles.len() as f32;
@@ -718,7 +762,7 @@ impl App {
                                 .min_w_0()
                                 .relative()
                                 .cursor_pointer()
-                                .child(div().w_full().h(px(tile_w * 9.0 / 16.0)).bg(rgb(0x000000)).child(img(t.image.clone()).size_full().object_fit(ObjectFit::Contain)))
+                                .child(div().w_full().h(px(tile_w * 9.0 / 16.0)).bg(rgb(0x000000)).child(img(t.image.full()).size_full().object_fit(ObjectFit::Contain)))
                                 .child(
                                     div()
                                         .absolute()
@@ -746,7 +790,7 @@ impl App {
                         .relative()
                         .overflow_hidden()
                         .bg(rgb(0x000000))
-                        .child(img(t.image.clone()).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).object_fit(ObjectFit::Fill))
+                        .child(monitor_picture(t, r))
                         .children(pan_bars(aw, ah, r))
                         .into_any_element()
                 }
@@ -951,7 +995,7 @@ impl App {
             let s = self.sessions.get(&c.id);
             let (sid, eid) = (c.id.clone(), c.id.clone());
             let current = self.st.active.as_deref() == Some(c.id.as_str());
-            let picture = s.and_then(|s| s.tiles.first()).map(|t| &t.image).or_else(|| self.shots.get(&c.id));
+            let picture = s.and_then(|s| s.tiles.first()).map(|t| t.image.full()).or_else(|| self.shots.get(&c.id).cloned());
             // The shortcut for an open session; anything but "Connected" is spelled out.
             let note = match (s, self.st.open.iter().position(|o| *o == c.id)) {
                 (Some(s), _) if s.status != Status::Connected => s.status.label().to_string(),
@@ -972,7 +1016,7 @@ impl App {
                     .hover(|st| st.border_color(rgb(ACCENT_DARK)))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_connection(&sid, window, cx)))
                     .child(div().w_full().h(px(137.0)).bg(rgb(0x000000)).flex().items_center().justify_center().child(match picture {
-                        Some(image) => img(image.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element(),
+                        Some(image) => img(image).size_full().object_fit(ObjectFit::Contain).into_any_element(),
                         None => svg().path("ui/connections.svg").size(px(40.0)).text_color(rgb(BORDER)).into_any_element(),
                     }))
                     .child(
@@ -1470,11 +1514,25 @@ impl Render for App {
         let corner = if NATIVE_FRAME || self.st.full || window.is_maximized() { 0.0 } else { 10.0 };
         self.corner_radius = corner;
         let view = self.st.view;
+        if let Some(start) = self.launch_start {
+            // GPUI's next-frame callback is a proxy for presentation.
+            if !self.launch_frame_scheduled {
+                self.launch_frame_scheduled = true;
+                window.on_next_frame(move |_, _| Self::trace_launch(start.elapsed(), "first_window_frame_proxy"));
+            }
+            if view == View::Menu {
+                self.launch_start = None;
+                window.on_next_frame(move |_, _| Self::trace_launch(start.elapsed(), "interactive_list_frame_proxy"));
+            }
+        }
         let capture = self.settings.capture_system_keys && view == View::Idle && self.active_session().map_or(false, |s| s.status == Status::Connected);
         if let Some(s) = &mut self.shortcuts {
             s.set(capture);
         }
         let content = self.remote_content(cx);
+        if crate::session_timing::enabled() {
+            self.trace_screen_frame(window);
+        }
 
         let area = div()
             .id("remote")
@@ -1506,6 +1564,10 @@ impl Render for App {
                 }
             }))
             .child(content)
+            .children((view == View::Idle && self.show_session_stats)
+                .then(|| self.active_session().filter(|s| s.status == Status::Connected))
+                .flatten()
+                .and_then(|session| self.session_stats(session)))
             .child(crate::app::held_mouse(cx.entity().downgrade(), |this, _, pos, b, d| this.held_pointer(pos, b, d)))
             .when(!self.st.pinned && bar, |d| d.child(self.pull_tab(cx)))
             .when(!self.st.pinned && bar && self.pull_drag.is_some(), |d| d.child(self.pull_drag_overlay(cx)))

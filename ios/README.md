@@ -51,7 +51,8 @@ The app icon is the desktop icon with square corners (iOS rounds them). After ch
 - Show the screen with Metal and pinch to zoom. Each update copies only the areas the Mac
   changed into one texture (rfb.rs records them when the iPhone app asks). The view is the
   size of the phone's screen, with mipmaps so a large screen stays legible when shrunk. The
-  shader is compiled at launch, so building needs no Metal toolchain download.
+  shaders are compiled in the background during connection setup and reused across sessions.
+  Building the app needs no Metal toolchain download.
 - Touch input: tap to click, two-finger tap to right-click, touch and hold then drag to drag,
   two-finger drag to scroll
 - Trackpad mode (the Pointer button in the toolbar; remembered between launches). One finger

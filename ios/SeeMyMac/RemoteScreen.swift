@@ -45,7 +45,7 @@ final class RemoteScreenView: UIView {
 
     init(session: RemoteSession) {
         scroll = ScreenScrollView(session: session)
-        renderer = ScreenRenderer()
+        renderer = LaunchTiming.measure("metal_renderer_init_duration") { ScreenRenderer() }
         super.init(frame: .zero)
         backgroundColor = .black
         if let renderer {

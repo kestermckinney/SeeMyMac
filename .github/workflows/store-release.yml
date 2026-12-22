@@ -1,0 +1,209 @@
+name: Store packages
+
+# Builds SeeMyMac for the App Store (iPhone and Mac) and the Microsoft Store. The direct
+# downloads are in release.yml; a problem here never holds them up.
+#
+#   vX.Y.Z tag          Builds all three and uploads the Apple builds to App Store Connect
+#                       (TestFlight). With the STORE_SUBMIT repository variable set to "true" it
+#                       also submits them for App Review and the Microsoft Store package for
+#                       certification.
+#   Run workflow        Builds all three and keeps them as workflow artifacts. Tick "upload" to
+#                       send the Apple builds to App Store Connect too. Never submits.
+#
+# Secrets, variables and one-time setup: packaging/STORES.md.
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload the Apple builds to App Store Connect (TestFlight)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: store-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BUNDLE_ID: io.github.kestermckinney.SeeMyMac
+
+jobs:
+  prepare:
+    name: Version and build number
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.info.outputs.version }}
+      build_number: ${{ steps.info.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: info
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([0-9.]*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
+            notes=packaging/ci/STORE_WHATS_NEW.txt
+            head -n1 "$notes" | grep -qF "$version" || { echo "Update $notes: its first line must name $version"; exit 1; }
+            [ "$(wc -m < "$notes")" -le 4000 ] || { echo "$notes is over the App Store's 4000 characters"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # App Store Connect needs a new, larger build number for every upload.
+          echo "build_number=$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Microsoft Store package
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the bundle
+        shell: pwsh
+        env:
+          # Only needed to override the defaults in packaging/windows/store/build_store.ps1.
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: ./packaging/ci/build-windows.ps1 -Store
+      - uses: actions/upload-artifact@v7
+        with:
+          name: microsoft-store
+          path: target/installers/*.msixbundle
+          if-no-files-found: error
+
+  macos:
+    name: Mac App Store package
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Import the distribution certificates
+        env:
+          CERTS_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          CERTS_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_P12_PASSWORD }}
+        run: packaging/ci/import_signing_certs.sh
+      - name: Write the provisioning profile
+        env:
+          PROFILE: ${{ secrets.MACOS_APPSTORE_PROFILE }}
+        run: |
+          [ -n "$PROFILE" ] || { echo "The MACOS_APPSTORE_PROFILE secret is missing"; exit 1; }
+          printf '%s' "$PROFILE" | base64 --decode > "$RUNNER_TEMP/SeeMyMac.provisionprofile"
+          echo "PROVISIONING_PROFILE=$RUNNER_TEMP/SeeMyMac.provisionprofile" >> "$GITHUB_ENV"
+      # gpui needs a recent stable Rust (1.100 or newer); the runner's own may be older.
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Build, sign and package
+        run: packaging/macos/build_appstore.sh "${{ needs.prepare.outputs.build_number }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-app-store
+          path: target/appstore/*-AppStore.pkg
+          if-no-files-found: error
+
+  ios:
+    name: iPhone App Store package
+    needs: prepare
+    # App Store Connect only takes iOS apps built with the iOS 26 SDK (Xcode 26) or later.
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ios/tailnet/go.mod
+          cache-dependency-path: ios/tailnet/go.sum
+      - name: Install XcodeGen
+        run: command -v xcodegen || brew install xcodegen
+      - name: Import the distribution certificates
+        env:
+          CERTS_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          CERTS_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_P12_PASSWORD }}
+        run: packaging/ci/import_signing_certs.sh
+      - name: Write the provisioning profile
+        env:
+          PROFILE: ${{ secrets.IOS_APPSTORE_PROFILE }}
+        run: |
+          [ -n "$PROFILE" ] || { echo "The IOS_APPSTORE_PROFILE secret is missing"; exit 1; }
+          printf '%s' "$PROFILE" | base64 --decode > "$RUNNER_TEMP/SeeMyMac.mobileprovision"
+          echo "PROVISIONING_PROFILE=$RUNNER_TEMP/SeeMyMac.mobileprovision" >> "$GITHUB_ENV"
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Build, archive and export
+        run: packaging/ios/build_appstore.sh "${{ needs.prepare.outputs.build_number }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-app-store
+          path: ios/build/export/SeeMyMac.ipa
+          if-no-files-found: error
+
+  app-store-connect:
+    name: App Store Connect (${{ matrix.platform }})
+    needs: [prepare, macos, ios]
+    if: github.ref_type == 'tag' || inputs.upload
+    runs-on: macos-26
+    timeout-minutes: 90
+    # Add required reviewers to this environment to approve each run by hand.
+    environment: store-release
+    strategy:
+      fail-fast: false
+      # Both platforms change the same App Store Connect record.
+      max-parallel: 1
+      matrix:
+        platform: [ios, macos]
+    env:
+      # The App Store Connect API key release.yml notarizes with; it needs the App Manager role.
+      NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY }}
+      NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+      NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
+      USES_NON_EXEMPT_ENCRYPTION: ${{ vars.USES_NON_EXEMPT_ENCRYPTION }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.platform }}-app-store
+          path: package
+      - name: Upload the build
+        run: packaging/ci/app_store.sh upload ${{ matrix.platform }} package/*
+      - name: Submit for App Review
+        if: github.ref_type == 'tag' && vars.STORE_SUBMIT == 'true'
+        run: packaging/ci/app_store.sh submit ${{ matrix.platform }} package/* "${{ needs.prepare.outputs.version }}"
+
+  partner-center:
+    name: Microsoft Store submission
+    needs: windows
+    # msstore can only update an app whose first submission was made by hand in Partner Center.
+    if: github.ref_type == 'tag' && vars.STORE_SUBMIT == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    environment: store-release
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: microsoft-store
+          path: package
+      - uses: microsoft/setup-msstore-cli@v1
+      - name: Upload and submit for certification
+        shell: pwsh
+        env:
+          MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+          MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+          MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+          MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          MSSTORE_PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+        run: |
+          foreach ($v in 'MSSTORE_TENANT_ID', 'MSSTORE_SELLER_ID', 'MSSTORE_CLIENT_ID', 'MSSTORE_CLIENT_SECRET', 'MSSTORE_PRODUCT_ID') {
+            if (-not [Environment]::GetEnvironmentVariable($v)) { throw "$v is not set (packaging/STORES.md)." }
+          }
+          $bundle = (Get-ChildItem package/*.msixbundle | Select-Object -First 1).FullName
+          msstore reconfigure --tenantId $env:MSSTORE_TENANT_ID --sellerId $env:MSSTORE_SELLER_ID `
+            --clientId $env:MSSTORE_CLIENT_ID --clientSecret $env:MSSTORE_CLIENT_SECRET
+          if ($LASTEXITCODE) { exit 1 }
+          msstore publish $bundle -id $env:MSSTORE_PRODUCT_ID
+          if ($LASTEXITCODE) { exit 1 }

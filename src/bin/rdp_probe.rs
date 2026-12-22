@@ -116,6 +116,14 @@ fn main() {
                 println!("[{:>5} ms] FIRST PICTURE {}x{} pixel(5,5)={:02x?}", t0.elapsed().as_millis(), f.width, f.height, &f.bgra[(5 * f.width as usize + 5) * 4..][..4]);
             }
         }
+        // With SEEMYMAC_SESSION_TIMING=1, log the once-a-second copy statistics as the app does.
+        {
+            let mut f = h.fb.lock().unwrap();
+            let decode_ms = f.timing_decode_ms();
+            if let Some(timing) = f.timing.as_mut() {
+                timing.report(decode_ms, None);
+            }
+        }
         if let (Some(t), false) = (first_frame, sent) {
             if t.elapsed() > Duration::from_millis(500) {
                 sent = true;
