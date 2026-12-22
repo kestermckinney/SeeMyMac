@@ -102,7 +102,9 @@ Assert-That ($p.ExitCode -eq 0) 'the uninstaller succeeded'
 for ($i = 0; $i -lt 50 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 200 }
 Assert-That (-not (Test-Path $exe)) 'uninstalling removed see_my_mac.exe'
 Assert-That (-not (Test-Path $uninstallKey)) 'uninstalling removed the uninstall entry'
-for ($i = 0; $i -lt 50 -and (Test-Path $appDir); $i++) { Start-Sleep -Milliseconds 200 }
+# The uninstaller hands over to a temporary copy of itself (_iu*.tmp), which removes the folder last.
+for ($i = 0; $i -lt 120 -and (Get-Process -Name '_iu*' -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+for ($i = 0; $i -lt 120 -and (Test-Path $appDir); $i++) { Start-Sleep -Milliseconds 250 }
 if (Test-Path $appDir) { Write-Host "left behind: $((Get-ChildItem $appDir).Name -join ', ')" }
 Assert-That (-not (Test-Path $appDir)) 'uninstalling removed the install folder'
 Install $NewInstaller
