@@ -95,6 +95,17 @@ wayland-protocols = "0.30"
 
 And implement the actual Wayland protocol communication in the tool's logic.
 
+## Boxes view
+
+SeeMyMac starts with a box for every saved connection; click one to connect, or its
+pencil to edit the connection. The boxes button on the
+toolbar shows the same view over an open session. A green dot marks the computers that are connected.
+
+A small screenshot is saved about two seconds after each connection is made and shown in that
+computer's box while it is not connected. The pictures are kept in a `screenshots` folder beside
+`connections.json`, readable only by you. Settings → General → *Save a screenshot after connecting*
+turns this off and deletes them; deleting a connection deletes its screenshot too.
+
 ## RDP (Remote Desktop Protocol)
 
 Connections set to **RDP** use a native client built on the [IronRDP](https://github.com/Devolutions/IronRDP)

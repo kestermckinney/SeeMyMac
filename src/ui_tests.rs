@@ -1068,6 +1068,67 @@ fn rejected_login_asks_again_and_saves_the_new_password(cx: &mut TestAppContext)
     crate::vault::delete("c1");
 }
 
+// ----- boxes --------------------------------------------------------------------------
+
+/// The start screen has a box for every saved connection; clicking one connects, a dot marks it,
+/// and its screenshot stays after the session ends, until screenshots are turned off.
+#[gpui::test]
+fn boxes_show_every_connection_and_keep_a_screenshot(cx: &mut TestAppContext) {
+    // Real threads (the fake Mac, the screenshot) wake the UI.
+    cx.executor().allow_parking();
+    let (port, _rx) = fake_mac(32, 18, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    draw(cx);
+    assert!(cx.debug_bounds("start").is_some() && cx.debug_bounds("card-1").is_some(), "both connections have a box at start-up");
+    assert!(cx.debug_bounds("card-dot-0").is_none(), "nothing is connected yet");
+    // The boxes already fill the window, so the button adds no overlay.
+    cx.update(|window, cx| view.update(cx, |a, cx| a.toggle_boxes(window, cx)));
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Idle);
+
+    // The pencil edits the connection instead of connecting.
+    let pencil = cx.debug_bounds("card-edit-1").expect("pencil painted").center();
+    cx.simulate_click(pencil, gpui::Modifiers::none());
+    view.read_with(cx, |a, _| {
+        assert_eq!((a.st.view, a.form.as_ref().map(|f| f.draft.id.as_str())), (View::Dialog, Some("c2")));
+        assert!(a.sessions.is_empty(), "the pencil must not connect");
+    });
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+
+    let card = cx.debug_bounds("card-0").expect("box painted").center();
+    cx.simulate_click(card, gpui::Modifiers::none());
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Password, "clicking a box connects");
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    tick_until(cx, &view, "the screenshot", |a| a.shots.get("c1").is_some());
+
+    cx.update(|window, cx| view.update(cx, |a, cx| a.toggle_boxes(window, cx)));
+    draw(cx);
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Switcher);
+    assert!(cx.debug_bounds("card-dot-0").is_some(), "the connected box has a dot");
+    assert!(cx.debug_bounds("card-1").is_some() && cx.debug_bounds("card-dot-1").is_none(), "the other is listed without one");
+    let pencil = cx.debug_bounds("card-edit-1").unwrap().center();
+    cx.simulate_click(pencil, gpui::Modifiers::none());
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Dialog);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(view.read_with(cx, |a, _| a.st.view), View::Switcher, "closing the dialog returns to the boxes");
+    draw(cx);
+    let card = cx.debug_bounds("card-0").unwrap().center();
+    cx.simulate_click(card, gpui::Modifiers::none());
+    view.read_with(cx, |a, _| assert_eq!((a.st.view, a.sessions.len()), (View::Idle, 1), "an open box switches to its session"));
+
+    cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
+    draw(cx);
+    assert!(cx.debug_bounds("start").is_some());
+    view.update(cx, |a, _| {
+        let image = a.shots.get("c1").expect("kept after disconnecting");
+        assert_eq!(image.as_bytes(0).unwrap()[..4], [0, 0, 255, 255], "the fake Mac's red screen");
+        a.set_save_screenshots(false);
+        assert!(a.shots.get("c1").is_none(), "turning screenshots off deletes them");
+    });
+    draw(cx);
+}
+
 // ----- connection manager -----------------------------------------------------------
 
 #[gpui::test]

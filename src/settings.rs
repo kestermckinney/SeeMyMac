@@ -89,6 +89,8 @@ pub struct Settings {
     /// Background opacity of the toolbar's island, in percent.
     #[serde(alias = "pinned_toolbar_opacity")]
     pub island_opacity: u8,
+    /// Keep a small screenshot of each computer, taken after connecting, for the boxes view.
+    pub save_screenshots: bool,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -112,6 +114,7 @@ impl Default for Settings {
             download_dir: "~/Downloads".into(),
             show_toolbar: true,
             island_opacity: 100,
+            save_screenshots: true,
             path: None,
         }
     }
@@ -151,6 +154,11 @@ impl Settings {
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)?;
         std::fs::rename(tmp, path)
+    }
+
+    /// Where screenshots are kept: beside settings.json (nowhere when settings are not saved).
+    pub fn screenshots_dir(&self) -> Option<PathBuf> {
+        self.path.as_ref()?.parent().map(|d| d.join("screenshots"))
     }
 
     /// The folder for files fetched from the Mac, with `~` expanded.
@@ -230,6 +238,7 @@ mod tests {
         assert_eq!(old.max_reconnects, 3);
         assert_eq!(old.default_proto, Proto::Apple);
         assert_eq!(old.island_opacity, 100);
+        assert!(old.save_screenshots);
         // Corrupt file: defaults, not a crash.
         std::fs::write(&path, "{nope").unwrap();
         assert_eq!(Settings::load(Some(path)).max_reconnects, 5);
