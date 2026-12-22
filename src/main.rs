@@ -23,7 +23,9 @@ fn main() {
         // Prefer the design's Inter font when installed; otherwise the system default.
         let font_start = launch_start.map(|_| std::time::Instant::now());
         let inter = gpui::font("Inter");
-        let font = platform_text.font_id(&inter).ok().map(|_| inter.family);
+        // On Windows, a failed lookup of an uninstalled family costs about 55 ms before the first
+        // frame (PERFORMANCE_PLAN.md S1), so ask DirectWrite whether the family exists first.
+        let font = (system_has_font_family("Inter") != Some(false)).then(|| platform_text.font_id(&inter).ok().map(|_| inter.family)).flatten();
         if let Some(start) = font_start {
             App::trace_launch(start.elapsed(), "font_lookup_duration");
         }
@@ -73,6 +75,25 @@ fn measure_startup_step<T>(launch: Option<std::time::Instant>, event: &str, step
         App::trace_launch(start.elapsed(), event);
     }
     result
+}
+
+/// Whether the system font collection has `family`; `None` where that isn't known cheaply.
+#[cfg(target_os = "windows")]
+fn system_has_font_family(family: &str) -> Option<bool> {
+    use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let mut collection = None;
+        factory.GetSystemFontCollection(&mut collection, false).ok()?;
+        let (mut index, mut exists) = (0u32, windows::core::BOOL::default());
+        collection?.FindFamilyName(&windows::core::HSTRING::from(family), &mut index, &mut exists).ok()?;
+        Some(exists.as_bool())
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn system_has_font_family(_: &str) -> Option<bool> {
+    None
 }
 
 #[cfg(target_os = "windows")]

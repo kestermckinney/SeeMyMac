@@ -78,7 +78,8 @@ Install $NewInstaller
 $new = Get-Machine $exe
 Write-Host "after upgrade: $new"
 Assert-That ($new -eq $Expect) "the upgrade replaced the $old build with the $Expect build"
-Assert-That ((Get-ChildItem $appDir -Filter 'unins*.exe').Count -eq 1) 'one uninstaller in the install folder'
+Write-Host "install folder: $((Get-ChildItem $appDir).Name -join ', ')"
+Assert-That (@(Get-ChildItem $appDir -Filter 'unins*.exe').Count -eq 1) 'one uninstaller in the install folder'
 Assert-That (Test-Path $uninstallKey) 'the uninstall entry is still registered'
 $version = (Get-ItemProperty $uninstallKey).DisplayVersion
 Write-Host "registered version: $version"
@@ -101,6 +102,9 @@ Assert-That ($p.ExitCode -eq 0) 'the uninstaller succeeded'
 for ($i = 0; $i -lt 50 -and (Test-Path $exe); $i++) { Start-Sleep -Milliseconds 200 }
 Assert-That (-not (Test-Path $exe)) 'uninstalling removed see_my_mac.exe'
 Assert-That (-not (Test-Path $uninstallKey)) 'uninstalling removed the uninstall entry'
+for ($i = 0; $i -lt 50 -and (Test-Path $appDir); $i++) { Start-Sleep -Milliseconds 200 }
+if (Test-Path $appDir) { Write-Host "left behind: $((Get-ChildItem $appDir).Name -join ', ')" }
+Assert-That (-not (Test-Path $appDir)) 'uninstalling removed the install folder'
 Install $NewInstaller
 Assert-That ((Get-Machine $exe) -eq $Expect) "a clean install picked the $Expect build"
 Assert-That (Start-Briefly 8) "the clean $Expect install starts and keeps running"

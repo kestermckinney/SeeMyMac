@@ -100,7 +100,9 @@ wayland-protocols = { version = "0.31", features = ["client", "unstable"] }
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
     # Hardware video probe for High Performance sessions (src/hp/winvideo.rs).
-    "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common"] }
+    "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+    # A cheap check for the Inter font before GPUI's lookup (src/main.rs).
+    "Win32_Graphics_DirectWrite"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

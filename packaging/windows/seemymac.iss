@@ -42,6 +42,10 @@ ArchitecturesAllowed=x86compatible
 ; ({userpf}) and uninstall entry (HKCU) are the same in both modes, so an x64 install replaces an
 ; earlier x86 one in place.
 ArchitecturesInstallIn64BitMode=x64compatible
+; An x64 install over an x86 one cannot append to that install's uninstall log, so Setup would add a
+; second uninstaller (unins001) and leave the first behind on uninstall. Every version installs the
+; same files, so a fresh log loses nothing.
+UninstallLogMode=overwrite
 
 [Files]
 Source: "{#BinaryArm64}"; DestDir: "{app}"; DestName: "see_my_mac.exe"; Check: IsArm64; Flags: ignoreversion
