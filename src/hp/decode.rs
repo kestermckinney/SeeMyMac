@@ -236,7 +236,30 @@ impl AvcDecoder {
     }
 }
 
+/// YUV → BGRA conversion time and pictures since the last [`take_conversion_time`] (all decoders).
+static CONVERSION: (std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU32::new(0));
+
+fn count_conversion(started: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CONVERSION.0.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    CONVERSION.1.fetch_add(1, Relaxed);
+}
+
+/// Pictures converted to BGRA and their mean conversion time since the last call.
+pub fn take_conversion_time() -> (u32, std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (ns, n) = (CONVERSION.0.swap(0, Relaxed), CONVERSION.1.swap(0, Relaxed));
+    (n, std::time::Duration::from_nanos(ns.checked_div(u64::from(n)).unwrap_or(0)))
+}
+
 fn to_bgra(f: &Frame, bgra: &mut Vec<u8>) -> Picture {
+    let started = std::time::Instant::now();
+    let picture = to_bgra_untimed(f, bgra);
+    count_conversion(started);
+    picture
+}
+
+fn to_bgra_untimed(f: &Frame, bgra: &mut Vec<u8>) -> Picture {
     planes_to_bgra(&f.y, &f.u, &f.v, f.width as usize, f.height as usize, false, bgra);
     Picture { width: f.width, height: f.height, scale: 1, hardware: None }
 }
@@ -566,6 +589,13 @@ fn narrow_plane<'a>(plane: &'a rust_h265::PixelData, shift: u32, scratch: &'a mu
 }
 
 fn hevc_to_bgra(f: &rust_h265::Frame, bgra: &mut Vec<u8>, planes: &mut [Vec<u8>; 3]) -> Picture {
+    let started = std::time::Instant::now();
+    let picture = hevc_to_bgra_untimed(f, bgra, planes);
+    count_conversion(started);
+    picture
+}
+
+fn hevc_to_bgra_untimed(f: &rust_h265::Frame, bgra: &mut Vec<u8>, planes: &mut [Vec<u8>; 3]) -> Picture {
     let full = f.chroma_format_idc == 3;
     let (w, h) = (f.width as usize, f.height as usize);
     let half = f.width > HALVE_ABOVE;

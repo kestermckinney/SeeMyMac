@@ -586,6 +586,8 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                 let (n, mean, worst) = d.take_latency();
                 log::debug!("HP HEVC: {n} pictures, decoding latency mean {} ms, worst {} ms", mean.as_millis(), worst.as_millis());
             }
+            let (converted, conversion) = super::decode::take_conversion_time();
+            log::debug!("HP conversion: {converted} pictures converted to BGRA, mean {:.2} ms", conversion.as_secs_f64() * 1000.0);
             stats_at = Instant::now();
             (n_pkts, n_pics, max_age, decoding) = (0, 0, Duration::ZERO, Duration::ZERO);
         }
