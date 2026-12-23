@@ -50,7 +50,8 @@ impl Render for SpanScreen {
         let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
         let rect = tile.as_ref().map(|(_, size, scaling, pan)| geometry::image_rect_pan(vw, vh, size.0 as f32, size.1 as f32, *scaling, *pan));
         let picture = tile.zip(rect).map(|((image, ..), r)| img(image).absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h)).object_fit(ObjectFit::Fill));
-        let bars = rect.map(|r| crate::view::pan_bars(vw, vh, r)).unwrap_or_default();
+        let thumb = self.app.read(cx).theme.text;
+        let bars = rect.map(|r| crate::view::pan_bars(thumb, vw, vh, r)).unwrap_or_default();
         div()
             .id("span-screen")
             .key_context("SeeMyMacSpan")

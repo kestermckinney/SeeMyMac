@@ -7,7 +7,8 @@ use crate::hp;
 use crate::model::{self, Connection, Proto, Scaling, Store};
 use crate::rdp;
 use crate::rfb::{self, Event, Input};
-use crate::settings::Settings;
+use crate::settings::{Appearance, Settings};
+use crate::view::Theme;
 use crate::shortcuts::Action;
 use crate::shots::{Shots, SHOT_DELAY};
 use crate::state::{AppState, Mon, View};
@@ -231,6 +232,11 @@ pub struct App {
     pub(crate) launch_frame_scheduled: bool,
     pub store: Store,
     pub settings: Settings,
+    /// The palette in use: `settings.appearance` resolved against the OS appearance.
+    /// Refreshed on every render and when the OS appearance changes.
+    pub theme: Theme,
+    /// The appearance choice last pushed to the platform window chrome.
+    pub(crate) appearance_applied: Option<Appearance>,
     pub settings_tab: SettingsTab,
     pub manage_query: String,
     /// Connection whose Delete button was pressed once (a second press confirms).
@@ -415,6 +421,7 @@ impl App {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let (wake, woken) = async_channel::bounded::<()>(1);
+        let theme = Theme::for_choice(settings.appearance, window.appearance());
         let shown = store.connections.iter().filter(|_| settings.save_screenshots).map(|c| c.id.as_str());
         let shots = Shots::load(settings.screenshots_dir(), shown);
         let mut app = Self {
@@ -426,6 +433,8 @@ impl App {
             frame_pending: false,
             store,
             settings,
+            theme,
+            appearance_applied: None,
             settings_tab: SettingsTab::General,
             manage_query: String::new(),
             confirm_delete: None,
@@ -507,6 +516,13 @@ impl App {
             }
         })
         .detach();
+        // Follow the OS appearance live (a "System" choice): re-resolve the palette.
+        cx.observe_window_appearance(window, |this, window, cx| {
+            this.theme = Theme::for_choice(this.settings.appearance, window.appearance());
+            cx.notify();
+        })
+        .detach();
+        app.sync_window_appearance(cx);
         // Closing the main window while spanning ends that connection, which closes the
         // full-screen windows on the other monitors too.
         let this = cx.entity().downgrade();

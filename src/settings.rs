@@ -7,6 +7,46 @@ use crate::shortcuts::Shortcuts;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// The app's colour scheme: its own light or dark palette, or the operating
+/// system's (`System`, the default, so the window follows the OS setting and
+/// changes when the OS setting changes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// The next choice, for the toolbar button that cycles through them.
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+
+    /// Whether this choice is dark, given whether the OS appearance is dark.
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
 /// Which local key is sent to the Mac as its Command key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommandKey {
@@ -91,6 +131,8 @@ pub struct Settings {
     pub island_opacity: u8,
     /// Keep a small screenshot of each computer, taken after connecting, for the boxes view.
     pub save_screenshots: bool,
+    /// Light, dark, or the operating system's own scheme.
+    pub appearance: Appearance,
     #[serde(skip)]
     path: Option<PathBuf>,
     #[serde(skip)]
@@ -117,6 +159,7 @@ impl Default for Settings {
             show_toolbar: true,
             island_opacity: 100,
             save_screenshots: true,
+            appearance: Appearance::System,
             path: None,
             loaded_defaults_after_error: false,
         }

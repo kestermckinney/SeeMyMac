@@ -9,20 +9,104 @@ use gpui::prelude::*;
 use gpui::*;
 use std::rc::Rc;
 
-// Visual tokens (design §9).
-pub(crate) const BG_CHROME: u32 = 0x0D1117;
-pub(crate) const BG_TITLE: u32 = 0x010409;
-pub(crate) const SURFACE: u32 = 0x161B22;
-pub(crate) const SELECTED: u32 = 0x1F2630;
-pub(crate) const BORDER: u32 = 0x30363D;
-pub(crate) const DIVIDER: u32 = 0x262C36;
-pub(crate) const TEXT: u32 = 0xE6EDF3;
-pub(crate) const MUTED: u32 = 0x9198A1;
-pub(crate) const ACCENT: u32 = 0x2F6FEB;
-pub(crate) const ACCENT_DARK: u32 = 0x6CA4FF;
-pub(crate) const OK: u32 = 0x3FB950;
-pub(crate) const WARN: u32 = 0xD29922;
-pub(crate) const DANGER: u32 = 0xF47067;
+/// The colour palette in use: the dark or light set of the visual tokens below.
+/// The values follow the operating system's own window colours (macOS
+/// `windowBackgroundColor` / `controlBackgroundColor` and their label and
+/// separator colours, as opaque approximations), so the bar and background sit
+/// at the same lightness as the native window frame beside them instead of at
+/// an unrelated near-black. `focus` is the accent colour drawn *on* a surface
+/// (focus rings, carets, links); in light mode it is the darker blue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Theme {
+    pub dark: bool,
+    pub bg_chrome: u32,
+    pub bg_title: u32,
+    pub surface: u32,
+    pub selected: u32,
+    pub border: u32,
+    pub divider: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub focus: u32,
+    pub ok: u32,
+    pub warn: u32,
+    pub danger: u32,
+}
+
+impl Theme {
+    pub const DARK: Theme = Theme {
+        dark: true,
+        bg_chrome: 0x2A2A2C,
+        bg_title: 0x232324,
+        surface: 0x353638,
+        selected: 0x434345,
+        border: 0x4C4C50,
+        divider: 0x3E3E42,
+        text: 0xF5F5F5,
+        muted: 0xA1A1A6,
+        accent: 0x0A84FF,
+        focus: 0x5FA3FF,
+        ok: 0x30D158,
+        warn: 0xFF9F0A,
+        danger: 0xFF6961,
+    };
+
+    pub const LIGHT: Theme = Theme {
+        dark: false,
+        bg_chrome: 0xECECEC,
+        bg_title: 0xE3E3E5,
+        surface: 0xFFFFFF,
+        selected: 0xDADADD,
+        border: 0xC6C6C8,
+        divider: 0xDFDFE1,
+        text: 0x1C1C1E,
+        muted: 0x6E6E73,
+        accent: 0x0071E3,
+        focus: 0x0066CC,
+        ok: 0x248A3C,
+        warn: 0xE08A00,
+        danger: 0xD92D20,
+    };
+
+    /// The palette for a settings choice, given the window's (OS) appearance.
+    pub(crate) fn for_choice(choice: crate::settings::Appearance, window_appearance: WindowAppearance) -> Theme {
+        let system_dark = matches!(window_appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        if choice.is_dark(system_dark) { Self::DARK } else { Self::LIGHT }
+    }
+}
+
+impl App {
+    /// The palette for the settings choice against this window's (OS) appearance.
+    pub(crate) fn resolved_theme(&self, window: &Window) -> Theme {
+        Theme::for_choice(self.settings.appearance, window.appearance())
+    }
+
+    /// Push the settings choice to the platform's window chrome, so the native
+    /// titlebar and border take the same light/dark appearance as the app's own
+    /// palette (on macOS this sets `NSApplication.appearance`; `System` clears
+    /// the override). Only done when the choice has changed.
+    pub(crate) fn sync_window_appearance(&mut self, cx: &mut Context<Self>) {
+        let choice = self.settings.appearance;
+        if self.appearance_applied == Some(choice) {
+            return;
+        }
+        self.appearance_applied = Some(choice);
+        cx.set_window_appearance(match choice {
+            crate::settings::Appearance::System => None,
+            crate::settings::Appearance::Light => Some(WindowAppearance::Light),
+            crate::settings::Appearance::Dark => Some(WindowAppearance::Dark),
+        });
+    }
+
+    /// The toolbar appearance button: cycle System → Light → Dark → System and save.
+    pub(crate) fn cycle_appearance(&mut self, cx: &mut Context<Self>) {
+        self.settings.appearance = self.settings.appearance.next();
+        self.save_settings();
+        self.sync_window_appearance(cx);
+        cx.notify();
+    }
+}
 
 /// macOS and Windows use the OS window frame; Linux draws its own GNOME-style header bar.
 pub const NATIVE_FRAME: bool = cfg!(any(target_os = "macos", target_os = "windows"));
@@ -30,21 +114,21 @@ pub(crate) const TITLE_H: f32 = 32.0;
 pub(crate) const TOOLBAR_H: f32 = 34.0;
 pub(crate) const PULL_H: f32 = 24.0;
 
-fn status_color(s: &Status) -> u32 {
+fn status_color(theme: Theme, s: &Status) -> u32 {
     match s {
-        Status::Connected => OK,
-        Status::Connecting | Status::Reconnecting => WARN,
-        Status::Failed(_) => DANGER,
+        Status::Connected => theme.ok,
+        Status::Connecting | Status::Reconnecting => theme.warn,
+        Status::Failed(_) => theme.danger,
     }
 }
 
 /// Thin scroll bars along the right and bottom edges, only while the picture `r` (placed in an
 /// `aw` x `ah` area) is larger than the area.
-pub(crate) fn pan_bars(aw: f32, ah: f32, r: geometry::Rect) -> Vec<Div> {
+pub(crate) fn pan_bars(thumb_color: u32, aw: f32, ah: f32, r: geometry::Rect) -> Vec<Div> {
     let bar = |track: f32, size: f32, pos: f32, horizontal: bool| {
         let thumb = (track * track / size).max(24.0).min(track);
         let at = (-pos / (size - track).max(1.0) * (track - thumb)).clamp(0.0, (track - thumb).max(0.0));
-        let b = div().absolute().rounded(px(2.0)).bg(rgba(0xFFFFFF66));
+        let b = div().absolute().rounded(px(2.0)).bg(rgb(thumb_color).alpha(0.4));
         if horizontal { b.left(px(at)).bottom(px(2.0)).w(px(thumb)).h(px(4.0)) } else { b.top(px(at)).right(px(2.0)).h(px(thumb)).w(px(4.0)) }
     };
     let mut v = vec![];
@@ -61,7 +145,7 @@ pub(crate) fn dot(color: u32) -> Div {
     div().size(px(8.0)).rounded_full().bg(rgb(color)).flex_none()
 }
 
-pub(crate) fn tool_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn tool_btn(theme: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(32.0))
@@ -71,12 +155,12 @@ pub(crate) fn tool_btn(id: impl Into<ElementId>, label: impl Into<SharedString>)
         .flex_none()
         .rounded(px(6.0))
         .cursor_pointer()
-        .text_color(rgb(TEXT))
-        .hover(|s| s.bg(rgb(SELECTED)))
+        .text_color(rgb(theme.text))
+        .hover(move |s| s.bg(rgb(theme.selected)))
         .child(label.into())
 }
 
-pub(crate) fn primary_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn primary_btn(theme: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(32.0))
@@ -85,14 +169,14 @@ pub(crate) fn primary_btn(id: impl Into<ElementId>, label: impl Into<SharedStrin
         .items_center()
         .rounded(px(6.0))
         .cursor_pointer()
-        .bg(rgb(ACCENT))
+        .bg(rgb(theme.accent))
         .text_color(rgb(0xFFFFFF))
         .font_weight(FontWeight::SEMIBOLD)
         .hover(|s| s.opacity(0.9))
         .child(label.into())
 }
 
-pub(crate) fn secondary_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn secondary_btn(theme: Theme, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(32.0))
@@ -102,14 +186,14 @@ pub(crate) fn secondary_btn(id: impl Into<ElementId>, label: impl Into<SharedStr
         .rounded(px(6.0))
         .cursor_pointer()
         .border_1()
-        .border_color(rgb(BORDER))
-        .text_color(rgb(TEXT))
-        .hover(|s| s.bg(rgb(SELECTED)))
+        .border_color(rgb(theme.border))
+        .text_color(rgb(theme.text))
+        .hover(move |s| s.bg(rgb(theme.selected)))
         .child(label.into())
 }
 
-pub(crate) fn label_text(t: &str) -> Div {
-    div().text_color(rgb(MUTED)).text_size(px(12.0)).child(t.to_string())
+pub(crate) fn label_text(theme: Theme, t: &str) -> Div {
+    div().text_color(rgb(theme.muted)).text_size(px(12.0)).child(t.to_string())
 }
 
 fn monitor_picture(tile: &crate::app::Tile, rect: geometry::Rect) -> AnyElement {
@@ -125,6 +209,7 @@ fn monitor_picture(tile: &crate::app::Tile, rect: geometry::Rect) -> AnyElement 
 
 impl App {
     pub(crate) fn text_field(&self, id: &'static str, field: Field, value: &str, placeholder: &str, masked: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = self.theme;
         let focused = self.field == field;
         let shown: String = if masked { "•".repeat(value.chars().count()) } else { value.to_string() };
         let cursor = self.cursor_for(field, value);
@@ -146,9 +231,9 @@ impl App {
             .flex()
             .items_center()
             .rounded(px(6.0))
-            .bg(rgb(BG_CHROME))
+            .bg(rgb(theme.bg_chrome))
             .border_1()
-            .border_color(rgb(if focused { ACCENT_DARK } else { BORDER }))
+            .border_color(rgb(if focused { theme.focus } else { theme.border }))
             .cursor_text()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -180,7 +265,7 @@ impl App {
                     let style = window.text_style();
                     let empty = shown.is_empty() && !focused;
                     let text: SharedString = if empty { placeholder.clone().into() } else { shown.clone().into() };
-                    let run = TextRun { len: text.len(), font: style.font(), color: rgb(if empty { MUTED } else { TEXT }).into(), background_color: None, underline: None, strikethrough: None };
+                    let run = TextRun { len: text.len(), font: style.font(), color: rgb(if empty { theme.muted } else { theme.text }).into(), background_color: None, underline: None, strikethrough: None };
                     let line = window.text_system().shape_line(text, style.font_size.to_pixels(window.rem_size()), &[run], None);
                     let caret = line.x_for_index(display_cursor);
                     let offset = if focused { (caret - bounds.size.width + px(2.0)).max(px(0.0)) } else { px(0.0) };
@@ -190,11 +275,11 @@ impl App {
                 },
                 move |bounds, (line, caret, offset, anchor), window, cx| {
                     if focused && caret != anchor {
-                        window.paint_quad(fill(Bounds::new(point(bounds.left() + caret.min(anchor) - offset, bounds.top()), size((caret - anchor).abs(), px(20.0))), rgb(ACCENT)));
+                        window.paint_quad(fill(Bounds::new(point(bounds.left() + caret.min(anchor) - offset, bounds.top()), size((caret - anchor).abs(), px(20.0))), rgb(theme.accent)));
                     }
                     line.paint(point(bounds.left() - offset, bounds.top()), px(20.0), gpui::TextAlign::Left, None, window, cx).ok();
                     if focused {
-                        window.paint_quad(fill(Bounds::new(point(bounds.left() + caret - offset, bounds.top() + px(2.0)), size(px(1.0), px(16.0))), rgb(ACCENT_DARK)));
+                        window.paint_quad(fill(Bounds::new(point(bounds.left() + caret - offset, bounds.top() + px(2.0)), size(px(1.0), px(16.0))), rgb(theme.focus)));
                     }
                 },
             ).w_full().h(px(20.0)))
@@ -203,6 +288,7 @@ impl App {
     /// A password field: dots, with an eye button at its right end that shows the password
     /// typed so far (and hides it again). `toggle` flips the dialog's `revealed` flag.
     pub(crate) fn password_field(&self, id: &'static str, field: Field, value: &str, placeholder: &str, revealed: bool, toggle: fn(&mut App), cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
         let eye_id = match id { "f-pass" => "f-pass-eye", "pw-pass" => "pw-pass-eye", _ => "pass-eye" };
         div()
             .relative()
@@ -226,12 +312,12 @@ impl App {
                         toggle(this);
                         cx.notify();
                     }))
-                    .child(svg().path(if revealed { "ui/eye-off.svg" } else { "ui/eye.svg" }).size(px(16.0)).text_color(rgb(if revealed { ACCENT_DARK } else { MUTED }))),
+                    .child(svg().path(if revealed { "ui/eye-off.svg" } else { "ui/eye.svg" }).size(px(16.0)).text_color(rgb(if revealed { theme.focus } else { theme.muted }))),
             )
     }
 
     /// The styled list shared by every dropdown and toolbar picker.
-    pub(crate) fn popup_list(id: &'static str, labels: &[SharedString], current: Option<usize>, on_pick: Rc<dyn Fn(&mut App, usize)>, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(crate) fn popup_list(theme: Theme, id: &'static str, labels: &[SharedString], current: Option<usize>, on_pick: Rc<dyn Fn(&mut App, usize)>, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut list = div()
             .id(SharedString::from(format!("{id}-list")))
             .occlude()
@@ -239,9 +325,9 @@ impl App {
             .flex()
             .flex_col()
             .rounded(px(6.0))
-            .bg(rgb(SURFACE))
+            .bg(rgb(theme.surface))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme.border))
             .shadow_lg();
         for (i, l) in labels.iter().enumerate() {
             let f = on_pick.clone();
@@ -255,8 +341,8 @@ impl App {
                     .flex_none()
                     .rounded(px(4.0))
                     .cursor_pointer()
-                    .bg(rgb(if current == Some(i) { SELECTED } else { SURFACE }))
-                    .hover(|s| s.bg(rgb(SELECTED)))
+                    .bg(rgb(if current == Some(i) { theme.selected } else { theme.surface }))
+                    .hover(move |s| s.bg(rgb(theme.selected)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pick = None;
                         f(this, i);
@@ -270,6 +356,7 @@ impl App {
 
     /// A drop-down picker: a button showing the current choice that opens a list.
     pub(crate) fn dropdown(&self, id: &'static str, labels: Vec<SharedString>, current: usize, on_pick: Rc<dyn Fn(&mut App, usize)>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
         let open = self.pick == Some(id);
         let button = div()
             .id(id)
@@ -280,18 +367,18 @@ impl App {
             .items_center()
             .justify_between()
             .rounded(px(6.0))
-            .bg(rgb(BG_CHROME))
+            .bg(rgb(theme.bg_chrome))
             .border_1()
-            .border_color(rgb(if open { ACCENT_DARK } else { BORDER }))
+            .border_color(rgb(if open { theme.focus } else { theme.border }))
             .cursor_pointer()
-            .hover(|s| s.border_color(rgb(ACCENT_DARK)))
+            .hover(move |s| s.border_color(rgb(theme.focus)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.pick = if this.pick == Some(id) { None } else { Some(id) };
                 cx.notify();
             }))
             .child(labels.get(current).cloned().unwrap_or_default())
-            .child(div().text_color(rgb(MUTED)).child("▾"));
-        let list = Self::popup_list(id, &labels, Some(current), on_pick, cx).absolute().top(px(34.0)).left_0().w_full();
+            .child(div().text_color(rgb(theme.muted)).child("▾"));
+        let list = Self::popup_list(theme, id, &labels, Some(current), on_pick, cx).absolute().top(px(34.0)).left_0().w_full();
         div().relative().w_full().child(button).when(open, |d| d.child(deferred(list).with_priority(1))).into_any_element()
     }
 
@@ -314,12 +401,13 @@ impl App {
     }
 
     /// A small on/off switch, sized and coloured like the island-opacity slider:
-    /// a pill track (`BORDER` when off, `ACCENT` when on) with the slider's
-    /// `ACCENT_DARK` thumb at the left when off and the right when on. GPUI has
+    /// a pill track (`theme.border` when off, `theme.accent` when on) with the slider's
+    /// `theme.focus` thumb at the left when off and the right when on. GPUI has
     /// no switch widget built in, so this is assembled from divs like the other
     /// controls here. Clicking it (or pressing Space/Enter while it has focus)
     /// reports the new value.
     pub(crate) fn switch(&self, id: &'static str, label: &'static str, on: bool, on_toggle: Rc<dyn Fn(&mut App, bool)>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = self.theme;
         let click = on_toggle.clone();
         let keys = on_toggle.clone();
         div()
@@ -334,9 +422,9 @@ impl App {
             .h(px(17.0))
             .flex_none()
             .rounded_full()
-            .bg(rgb(if on { ACCENT } else { BORDER }))
+            .bg(rgb(if on { theme.accent } else { theme.border }))
             .cursor_pointer()
-            .focus_visible(|s| s.border_1().border_color(rgb(ACCENT_DARK)))
+            .focus_visible(move |s| s.border_1().border_color(rgb(theme.focus)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 click(this, !on);
                 cx.notify();
@@ -355,23 +443,25 @@ impl App {
                     .left(px(if on { 16.0 } else { 2.0 }))
                     .size(px(13.0))
                     .rounded_full()
-                    .bg(rgb(ACCENT_DARK)),
+                    .bg(rgb(theme.focus)),
             )
     }
 
     /// An on/off setting, shown as a switch.
     pub(crate) fn check(&self, id: &'static str, text: &'static str, on: bool, apply: impl Fn(&mut Connection, bool) + 'static, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
         let sw = self.switch(id, text, on, Rc::new(move |this, v| {
             if let Some(f) = &mut this.form {
                 apply(&mut f.draft, v);
             }
         }), cx);
-        div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(text))).child(div().flex_1().min_w_0().child(sw)).into_any_element()
+        div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(theme, text))).child(div().flex_1().min_w_0().child(sw)).into_any_element()
     }
 
     // ----- chrome -----------------------------------------------------------
 
     fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let title = match (self.active_conn(), self.st.active.is_some()) {
             (Some(c), true) => format!("{} — {} — Remote Desktop", c.display_name(), c.host),
             _ => "SeeMyMac — Remote Desktop".to_string(),
@@ -386,8 +476,8 @@ impl App {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_color(rgb(MUTED))
-                .hover(move |s| if danger { s.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF)) } else { s.bg(rgb(SELECTED)).text_color(rgb(TEXT)) })
+                .text_color(rgb(theme.muted))
+                .hover(move |s| if danger { s.bg(rgb(0xC42B1C)).text_color(rgb(0xFFFFFF)) } else { s.bg(rgb(theme.selected)).text_color(rgb(theme.text)) })
                 // Keep the press from reaching the title bar, whose mouse-down starts a
                 // window move: the compositor would take the pointer and the click
                 // would never complete.
@@ -404,9 +494,9 @@ impl App {
             .flex_none()
             .flex()
             .items_center()
-            .bg(rgb(BG_TITLE))
+            .bg(rgb(theme.bg_title))
             .border_b_1()
-            .border_color(rgb(DIVIDER))
+            .border_color(rgb(theme.divider))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, _| {
                 if ev.click_count >= 2 {
                     window.zoom_window();
@@ -419,19 +509,20 @@ impl App {
                 Some(i) => img(i).size(px(20.0)).object_fit(ObjectFit::Contain).into_any_element(),
                 None => div().into_any_element(),
             }))
-            .child(div().flex_1().truncate().text_center().font_weight(FontWeight::BOLD).text_color(rgb(TEXT)).text_size(px(13.0)).child(title))
+            .child(div().flex_1().truncate().text_center().font_weight(FontWeight::BOLD).text_color(rgb(theme.text)).text_size(px(13.0)).child(title))
             .child(win_btn("win-min", "–", false).on_click(cx.listener(|_, _, window, _| window.minimize_window())))
             .child(win_btn("win-max", "▢", false).on_click(cx.listener(|_, _, window, _| window.zoom_window())))
             .child(win_btn("win-close", "✕", true).on_click(cx.listener(|this, _, _, cx| this.quit(cx))))
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let active = self.st.active.clone();
         let mut tabs = div().flex().items_center().h_full().min_w_0().overflow_hidden();
         for (i, id) in self.st.open.iter().enumerate() {
             let (name, color) = match (self.store.get(id), self.sessions.get(id)) {
-                (Some(c), Some(s)) => (c.display_name().to_string(), status_color(&s.status)),
-                _ => (id.clone(), MUTED),
+                (Some(c), Some(s)) => (c.display_name().to_string(), status_color(theme, &s.status)),
+                _ => (id.clone(), theme.muted),
             };
             let is_active = active.as_deref() == Some(id.as_str());
             let sid = id.clone();
@@ -446,9 +537,9 @@ impl App {
                     .gap(px(8.0))
                     .cursor_pointer()
                     .border_b_2()
-                    .border_color(rgb(if is_active { ACCENT_DARK } else { BG_CHROME }))
-                    .bg(rgb(if is_active { SELECTED } else { BG_CHROME }))
-                    .hover(|s| s.bg(rgb(SELECTED)))
+                    .border_color(rgb(if is_active { theme.focus } else { theme.bg_chrome }))
+                    .bg(rgb(if is_active { theme.selected } else { theme.bg_chrome }))
+                    .hover(move |s| s.bg(rgb(theme.selected)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.st.switch_to(&sid);
                         window.focus(&this.focus, cx);
@@ -464,8 +555,8 @@ impl App {
                             .items_center()
                             .justify_center()
                             .rounded(px(4.0))
-                            .text_color(rgb(MUTED))
-                            .hover(|s| s.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                            .text_color(rgb(theme.muted))
+                            .hover(move |s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_session(&cid, window, cx);
@@ -488,8 +579,8 @@ impl App {
                     .items_center()
                     .cursor_pointer()
                     .rounded(px(4.0))
-                    .bg(rgb(if sel { ACCENT } else { BG_CHROME }))
-                    .text_color(rgb(if sel { 0xFFFFFF } else { TEXT }))
+                    .bg(rgb(if sel { theme.accent } else { theme.bg_chrome }))
+                    .text_color(rgb(if sel { 0xFFFFFF } else { theme.text }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let a = this.st.active.clone();
                         this.set_monitor(&a, m);
@@ -504,7 +595,7 @@ impl App {
                 .p(px(2.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme.border))
                 .child(seg("mon1", "1", Mon::One, cx))
                 .child(seg("mon2", "2", Mon::Two, cx))
                 .child(seg("monall", "Both", Mon::All, cx))
@@ -521,56 +612,68 @@ impl App {
             .items_center()
             .gap(px(4.0))
             .px(px(4.0))
-            .bg(rgb(BG_CHROME))
+            .bg(rgb(theme.bg_chrome))
             .border_b_1()
-            .border_color(rgb(DIVIDER))
-            .child(tool_btn("btn-connections", "").child(svg().path("ui/menu.svg").size(px(15.3)).text_color(rgb(TEXT))).on_click(cx.listener(|this, _, window, cx| this.toggle_menu(window, cx))))
+            .border_color(rgb(theme.divider))
+            .child(tool_btn(theme, "btn-connections", "").child(svg().path("ui/menu.svg").size(px(15.3)).text_color(rgb(theme.text))).on_click(cx.listener(|this, _, window, cx| this.toggle_menu(window, cx))))
             .child(tabs)
-            .child(tool_btn("btn-new", "+").on_click(cx.listener(|this, _, window, cx| this.new_connection_dialog(window, cx))))
+            .child(tool_btn(theme, "btn-new", "+").on_click(cx.listener(|this, _, window, cx| this.new_connection_dialog(window, cx))))
             .child(div().flex_1())
             .children(mon_sel)
-            .child(div().px(px(8.0)).text_color(rgb(MUTED)).flex_none().child(res))
+            .child(div().px(px(8.0)).text_color(rgb(theme.muted)).flex_none().child(res))
             .when(self.active_session().is_some_and(|s| s.status == Status::Connected), |d| {
-                d.child(tool_btn("btn-session-stats", "Stats")
+                d.child(tool_btn(theme, "btn-session-stats", "Stats")
                     .debug_selector(|| "btn-session-stats".into())
-                    .when(self.show_session_stats, |b| b.text_color(rgb(ACCENT_DARK)))
+                    .when(self.show_session_stats, |b| b.text_color(rgb(theme.focus)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_session_stats = !this.show_session_stats;
                         cx.notify();
                     })))
             })
-            .child(tool_btn("btn-switch", "").child(svg().path("ui/switch.svg").size(px(16.0)).text_color(rgb(TEXT))).on_click(cx.listener(|this, _, window, cx| this.toggle_boxes(window, cx))))
+            .child(tool_btn(theme, "btn-switch", "").child(svg().path("ui/switch.svg").size(px(16.0)).text_color(rgb(theme.text))).on_click(cx.listener(|this, _, window, cx| this.toggle_boxes(window, cx))))
+            .child(
+                tool_btn(theme, "btn-appearance", "")
+                    .debug_selector(|| "btn-appearance".into())
+                    .aria_label(format!("Appearance: {}. Click to change.", self.settings.appearance.label()))
+                    .child(svg().path(match self.settings.appearance {
+                        crate::settings::Appearance::System => "ui/appearance.svg",
+                        crate::settings::Appearance::Light => "ui/sun.svg",
+                        crate::settings::Appearance::Dark => "ui/moon.svg",
+                    }).size(px(16.0)).text_color(rgb(theme.text)))
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_appearance(cx))),
+            )
             .when(self.active_session().map_or(false, |s| s.status == Status::Connected && s.virtual_pending.is_some()), |d| {
-                d.child(tool_btn("btn-virtual", "Use virtual display").on_click(cx.listener(|this, _, _, cx| this.use_virtual_display(cx))))
+                d.child(tool_btn(theme, "btn-virtual", "Use virtual display").on_click(cx.listener(|this, _, _, cx| this.use_virtual_display(cx))))
             })
-            .child(tool_btn("btn-cad", "").child(svg().path("ui/keys.svg").size(px(16.0)).text_color(rgb(TEXT))).child(div().ml(px(4.0)).text_color(rgb(MUTED)).child("▾")).on_click(cx.listener(|this, _, _, cx| {
+            .child(tool_btn(theme, "btn-cad", "").child(svg().path("ui/keys.svg").size(px(16.0)).text_color(rgb(theme.text))).child(div().ml(px(4.0)).text_color(rgb(theme.muted)).child("▾")).on_click(cx.listener(|this, _, _, cx| {
                 this.pick = if this.pick == Some("tb-keys") { None } else { Some("tb-keys") };
                 cx.notify();
             })))
-            .child(tool_btn("btn-scale", "").child(svg().path("ui/scale.svg").size(px(16.0)).text_color(rgb(TEXT))).child(div().ml(px(6.0)).child(self.active_session().map_or(Scaling::Fit, |s| s.scaling).short())).child(div().ml(px(4.0)).text_color(rgb(MUTED)).child("▾")).on_click(cx.listener(|this, _, _, cx| {
+            .child(tool_btn(theme, "btn-scale", "").child(svg().path("ui/scale.svg").size(px(16.0)).text_color(rgb(theme.text))).child(div().ml(px(6.0)).child(self.active_session().map_or(Scaling::Fit, |s| s.scaling).short())).child(div().ml(px(4.0)).text_color(rgb(theme.muted)).child("▾")).on_click(cx.listener(|this, _, _, cx| {
                 this.pick = if this.pick == Some("tb-scale") { None } else { Some("tb-scale") };
                 cx.notify();
             })))
             .child(
-                tool_btn("btn-pin", "")
-                    .child(svg().path(if self.st.pinned { "ui/pin.svg" } else { "ui/pin-off.svg" }).size(px(16.0)).text_color(rgb(if self.st.pinned { ACCENT_DARK } else { MUTED })))
+                tool_btn(theme, "btn-pin", "")
+                    .child(svg().path(if self.st.pinned { "ui/pin.svg" } else { "ui/pin-off.svg" }).size(px(16.0)).text_color(rgb(if self.st.pinned { theme.focus } else { theme.muted })))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.st.toggle_pin();
                         cx.notify();
                     })),
             )
             .child(
-                tool_btn("btn-full", "")
-                    .child(svg().path(if self.st.full { "ui/fullscreen-exit.svg" } else { "ui/fullscreen.svg" }).size(px(16.0)).text_color(rgb(TEXT)))
+                tool_btn(theme, "btn-full", "")
+                    .child(svg().path(if self.st.full { "ui/fullscreen-exit.svg" } else { "ui/fullscreen.svg" }).size(px(16.0)).text_color(rgb(theme.text)))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
             )
     }
 
     fn session_stats(&self, session: &crate::app::Session) -> Option<Div> {
+        let theme = self.theme;
         let handle = session.handle.as_ref()?;
         let mut stats = div().absolute().top(px(8.0)).left(px(8.0))
             .flex().flex_col().gap(px(6.0)).px(px(10.0)).py(px(8.0))
-            .rounded(px(8.0)).bg(rgba(0x0D1117EB)).text_size(px(12.0));
+            .rounded(px(8.0)).bg(rgb(theme.surface).alpha(0.92)).text_size(px(12.0));
         for (stream, fb) in std::iter::once(&handle.fb).chain(handle.fb2.as_ref()).enumerate() {
             let fb = fb.lock().unwrap();
             if stream > 0 && fb.version == 0 {
@@ -592,6 +695,7 @@ impl App {
 
     /// Picker lists opened from the toolbar (scaling and special key combinations).
     fn toolbar_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let (id, labels, current, on_pick): (&'static str, Vec<SharedString>, Option<usize>, Rc<dyn Fn(&mut App, usize)>) = if self.pick == Some("tb-keys") {
             ("tb-keys", KEY_COMBOS.iter().map(|c| SharedString::from(c.label)).collect(), None, Rc::new(|this, i| this.send_key_combo(i)))
         } else {
@@ -608,11 +712,11 @@ impl App {
                 this.pick = None;
                 cx.notify();
             })))
-            .child(Self::popup_list(id, &labels, current, on_pick, cx).absolute().top(px(2.0)).right(px(8.0)).w(px(220.0)))
+            .child(Self::popup_list(theme, id, &labels, current, on_pick, cx).absolute().top(px(2.0)).right(px(8.0)).w(px(220.0)))
     }
 
     /// The progress or result of a file drop, at the bottom of the screen.
-    fn file_note(n: &crate::app::FileNote, cx: &mut Context<Self>) -> impl IntoElement {
+    fn file_note(theme: Theme, n: &crate::app::FileNote, cx: &mut Context<Self>) -> impl IntoElement {
         let reveal = n.reveal.clone();
         let fetch = n.fetch.clone();
         div().absolute().bottom(px(16.0)).left_0().right_0().flex().justify_center().child(
@@ -626,19 +730,20 @@ impl App {
                 .px(px(14.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
-                .bg(rgba(0x0D1117E6))
+                .bg(rgb(theme.surface).alpha(0.92))
                 .border_1()
-                .border_color(if n.error { rgb(0xE5534B) } else { rgb(BORDER) })
+                .border_color(if n.error { rgb(0xE5534B) } else { rgb(theme.border) })
                 .text_size(px(12.0))
                 .child(n.text.clone())
-                .children(reveal.map(|p| secondary_btn("file-note-show", "Show in folder").on_click(cx.listener(move |this, _, _, cx| this.show_in_folder(&p, cx)))))
-                .children((!fetch.is_empty()).then(|| primary_btn("file-note-get", "Get").on_click(cx.listener(move |this, _, _, cx| this.fetch_mac_files(fetch.clone(), cx))))),
+                .children(reveal.map(|p| secondary_btn(theme, "file-note-show", "Show in folder").on_click(cx.listener(move |this, _, _, cx| this.show_in_folder(&p, cx)))))
+                .children((!fetch.is_empty()).then(|| primary_btn(theme, "file-note-get", "Get").on_click(cx.listener(move |this, _, _, cx| this.fetch_mac_files(fetch.clone(), cx))))),
         )
     }
 
     /// Shown while an Apple HP session that wants a virtual display is still on the
     /// Mac's own screen (where a locked Mac shows its login window).
     fn virtual_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         div().absolute().bottom(px(16.0)).left_0().right_0().flex().justify_center().child(
             div()
                 .id("virtual-banner")
@@ -650,16 +755,16 @@ impl App {
                 .px(px(14.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
-                .bg(rgba(0x0D1117E6))
+                .bg(rgb(theme.surface).alpha(0.92))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme.border))
                 .child(div().text_size(px(12.0)).child(if self.active_session().map_or(false, |s| s.big_screen) {
                     "This Mac's 5K screen is slow to show here, so input lags. Log in if it is locked, then switch."
                 } else {
                     "Showing the Mac's own screen. Virtual displays may start with an empty desktop."
                 }))
-                .child(primary_btn("banner-virtual", "Use virtual display").on_click(cx.listener(|this, _, _, cx| this.use_virtual_display(cx))))
-                .child(secondary_btn("banner-stay", "Stay on this screen").on_click(cx.listener(|this, _, _, cx| {
+                .child(primary_btn(theme, "banner-virtual", "Use virtual display").on_click(cx.listener(|this, _, _, cx| this.use_virtual_display(cx))))
+                .child(secondary_btn(theme, "banner-stay", "Stay on this screen").on_click(cx.listener(|this, _, _, cx| {
                     let id = this.st.active.clone();
                     if let Some(s) = id.and_then(|id| this.sessions.get_mut(&id)) {
                         s.virtual_pending = None;
@@ -670,9 +775,10 @@ impl App {
     }
 
     fn pull_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let (name, color, status) = match (self.active_conn(), self.active_session()) {
-            (Some(c), Some(s)) => (c.display_name().to_string(), status_color(&s.status), s.status.label()),
-            _ => ("No sessions".to_string(), MUTED, ""),
+            (Some(c), Some(s)) => (c.display_name().to_string(), status_color(theme, &s.status), s.status.label()),
+            _ => ("No sessions".to_string(), theme.muted, ""),
         };
         let more = self.st.open.len().saturating_sub(1);
         let mon = self.st.active.as_deref().map(|a| self.st.monitor(a));
@@ -692,14 +798,14 @@ impl App {
                 .items_center()
                 .gap(px(8.0))
                 .rounded_b(px(6.0))
-                .bg(rgb(BG_CHROME).alpha(opacity))
+                .bg(rgb(theme.bg_chrome).alpha(opacity))
                 .border_1()
                 .border_t_0()
-                .border_color(rgb(BORDER).alpha(opacity))
+                .border_color(rgb(theme.border).alpha(opacity))
                 .text_size(px(12.0))
                 .cursor(if sliding { CursorStyle::ClosedHand } else { CursorStyle::PointingHand })
                 .occlude()
-                .hover(|s| s.bg(rgb(SELECTED).alpha(opacity)))
+                .hover(move |s| s.bg(rgb(theme.selected).alpha(opacity)))
                 // A click pins the toolbar; pressing and sliding moves the tab sideways so the
                 // remote screen under it can be used. Both finish in `pull_drag_overlay`.
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -712,15 +818,15 @@ impl App {
                 .child(canvas(move |b, _, _| width.set(f32::from(b.size.width) + 2.0), |_, _, _, _| ()).absolute().top_0().left_0().size_full())
                 .child(dot(color))
                 .child(name)
-                .child(div().text_color(rgb(MUTED)).child(status))
+                .child(div().text_color(rgb(theme.muted)).child(status))
                 .when(monitors > 1, |d| {
-                    d.child(div().text_color(rgb(MUTED)).child(match mon {
+                    d.child(div().text_color(rgb(theme.muted)).child(match mon {
                         Some(Mon::Two) => "Monitor 2",
                         Some(Mon::All) => "Both monitors",
                         _ => "Monitor 1",
                     }))
                 })
-                .when(more > 0, |d| d.child(div().text_color(rgb(MUTED)).child(format!("+{more} more")))),
+                .when(more > 0, |d| d.child(div().text_color(rgb(theme.muted)).child(format!("+{more} more")))),
         )
     }
 
@@ -777,6 +883,7 @@ impl App {
     // ----- remote area ------------------------------------------------------
 
     fn remote_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
         let area = self.area.get();
         let (aw, ah) = (f32::from(area.size.width), f32::from(area.size.height));
         let Some(id) = self.st.active.clone() else {
@@ -792,12 +899,12 @@ impl App {
                     // "Span all local monitors": this window shows the monitor on its own display.
                     let t = s.tiles.iter().find(|t| t.monitor == self.span_main).unwrap_or(&s.tiles[0]);
                     let r = geometry::image_rect_pan(aw, ah, t.size.0 as f32, t.size.1 as f32, s.scaling, s.span_pans.get(t.monitor).copied().unwrap_or_default());
-                    div().size_full().relative().overflow_hidden().bg(rgb(0x000000)).child(monitor_picture(t, r)).children(pan_bars(aw, ah, r)).into_any_element()
+                    div().size_full().relative().overflow_hidden().bg(rgb(0x000000)).child(monitor_picture(t, r)).children(pan_bars(theme.text, aw, ah, r)).into_any_element()
                 } else if mon == Mon::All && s.tiles.len() > 1 {
                     // Monitors side by side at 16:9 on a dark letterbox, each labelled (§5).
                     let n = s.tiles.len() as f32;
                     let tile_w = ((aw - 16.0 - 8.0 * (n - 1.0)) / n).max(1.0);
-                    let mut row = div().size_full().flex().items_center().justify_center().gap(px(8.0)).p(px(8.0)).bg(rgb(BG_TITLE));
+                    let mut row = div().size_full().flex().items_center().justify_center().gap(px(8.0)).p(px(8.0)).bg(rgb(theme.bg_title));
                     for (i, t) in s.tiles.iter().enumerate() {
                         let zoom = if t.monitor == 0 { Mon::One } else { Mon::Two };
                         let zid = id.clone();
@@ -818,6 +925,7 @@ impl App {
                                         .py(px(2.0))
                                         .rounded(px(4.0))
                                         .bg(rgba(0x000000B3))
+                                        .text_color(rgb(0xFFFFFF))
                                         .text_size(px(12.0))
                                         .child(format!("Monitor {} · {} × {}", t.monitor + 1, t.resolution.0, t.resolution.1)),
                                 )
@@ -837,7 +945,7 @@ impl App {
                         .overflow_hidden()
                         .bg(rgb(0x000000))
                         .child(monitor_picture(t, r))
-                        .children(pan_bars(aw, ah, r))
+                        .children(pan_bars(theme.text, aw, ah, r))
                         .into_any_element()
                 }
             }
@@ -852,13 +960,13 @@ impl App {
                     .justify_center()
                     .gap(px(12.0))
                     .p(px(24.0))
-                    .child(div().flex().items_center().gap(px(8.0)).child(dot(DANGER)).child(div().font_weight(FontWeight::MEDIUM).child(format!("Could not connect to {host}"))))
-                    .child(div().max_w(px(520.0)).text_color(rgb(MUTED)).child(msg.clone()))
+                    .child(div().flex().items_center().gap(px(8.0)).child(dot(theme.danger)).child(div().font_weight(FontWeight::MEDIUM).child(format!("Could not connect to {host}"))))
+                    .child(div().max_w(px(520.0)).text_color(rgb(theme.muted)).child(msg.clone()))
                     .child(
                         div()
                             .flex()
                             .gap(px(8.0))
-                            .child(primary_btn("retry", "Try again").on_click(cx.listener(move |this, _, window, cx| {
+                            .child(primary_btn(theme, "retry", "Try again").on_click(cx.listener(move |this, _, window, cx| {
                                 // Re-prompt for a login when the connection asks for one.
                                 let needs_login = this.sessions.get(&rid).map_or(false, |s| matches!(&s.status, Status::Failed(m) if crate::rfb::wants_login(m)));
                                 if needs_login {
@@ -867,7 +975,7 @@ impl App {
                                     this.retry_session(&rid, cx);
                                 }
                             })))
-                            .child(secondary_btn("close-failed", "Close").on_click(cx.listener(move |this, _, window, cx| this.close_session(&cid, window, cx)))),
+                            .child(secondary_btn(theme, "close-failed", "Close").on_click(cx.listener(move |this, _, window, cx| this.close_session(&cid, window, cx)))),
                     )
                     .into_any_element()
             }
@@ -891,10 +999,10 @@ impl App {
                     .justify_center()
                     .gap(px(10.0))
                     .p(px(24.0))
-                    .child(div().flex().items_center().gap(px(8.0)).child(dot(WARN)).child(div().font_weight(FontWeight::MEDIUM).child(title)).child(div().text_color(rgb(MUTED)).child(format!("{secs}s"))))
-                    .child(div().max_w(px(560.0)).text_color(rgb(MUTED)).child(s.stage.clone()))
-                    .child(div().max_w(px(560.0)).text_color(rgb(MUTED)).child(hint))
-                    .child(secondary_btn("cancel-connect", "Cancel").on_click(cx.listener(move |this, _, window, cx| this.close_session(&cid, window, cx))))
+                    .child(div().flex().items_center().gap(px(8.0)).child(dot(theme.warn)).child(div().font_weight(FontWeight::MEDIUM).child(title)).child(div().text_color(rgb(theme.muted)).child(format!("{secs}s"))))
+                    .child(div().max_w(px(560.0)).text_color(rgb(theme.muted)).child(s.stage.clone()))
+                    .child(div().max_w(px(560.0)).text_color(rgb(theme.muted)).child(hint))
+                    .child(secondary_btn(theme, "cancel-connect", "Cancel").on_click(cx.listener(move |this, _, window, cx| this.close_session(&cid, window, cx))))
                     .into_any_element()
             }
         }
@@ -903,6 +1011,7 @@ impl App {
     // ----- overlays ---------------------------------------------------------
 
     fn menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let q = self.quick.clone();
         let matches = |c: &&Connection| {
             let ql = q.trim().to_lowercase();
@@ -910,8 +1019,8 @@ impl App {
         };
         let all: Vec<Connection> = self.store.connections.iter().filter(matches).cloned().collect();
 
-        let section = |t: String| div().px(px(14.0)).pt(px(10.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(MUTED)).child(t);
-        let row_base = |id: ElementId| div().id(id).min_h(px(40.0)).px(px(14.0)).flex().items_center().gap(px(10.0)).cursor_pointer().hover(|s| s.bg(rgb(SELECTED)));
+        let section = |t: String| div().px(px(14.0)).pt(px(10.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(theme.muted)).child(t);
+        let row_base = |id: ElementId| div().id(id).min_h(px(40.0)).px(px(14.0)).flex().items_center().gap(px(10.0)).cursor_pointer().hover(move |s| s.bg(rgb(theme.selected)));
 
         let mut list = div().flex().flex_col();
 
@@ -924,16 +1033,16 @@ impl App {
                 let sid = id.clone();
                 list = list.child(
                     row_base(ElementId::from(("act", i)))
-                        .bg(rgb(if current { SELECTED } else { SURFACE }))
+                        .bg(rgb(if current { theme.selected } else { theme.surface }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.st.switch_to(&sid);
                             window.focus(&this.focus, cx);
                             cx.notify();
                         }))
-                        .child(dot(status_color(&s.status)))
+                        .child(dot(status_color(theme, &s.status)))
                         .child(div().flex_1().truncate().child(c.display_name().to_string()))
-                        .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(s.status.label()))
-                        .when(i < 9, |d| d.child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(self.settings.shortcuts.label_with(Action::GoToSession, &(i + 1).to_string())))),
+                        .child(div().text_size(px(12.0)).text_color(rgb(theme.muted)).child(s.status.label()))
+                        .when(i < 9, |d| d.child(div().text_size(px(11.0)).text_color(rgb(theme.muted)).child(self.settings.shortcuts.label_with(Action::GoToSession, &(i + 1).to_string())))),
                 );
             }
         }
@@ -943,9 +1052,9 @@ impl App {
             let (oid, eid) = (c.id.clone(), c.id.clone());
             row_base(ElementId::from((prefix, idx)))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_connection(&oid, window, cx)))
-                .child(svg().path("ui/connections.svg").size(px(18.0)).text_color(rgb(TEXT)))
+                .child(svg().path("ui/connections.svg").size(px(18.0)).text_color(rgb(theme.text)))
                 .child(div().flex_1().min_w_0().truncate().child(c.display_name().to_string()))
-                .when(open, |d| d.child(div().px(px(6.0)).py(px(1.0)).rounded(px(4.0)).bg(rgb(SELECTED)).border_1().border_color(rgb(BORDER)).text_size(px(11.0)).child("Open")))
+                .when(open, |d| d.child(div().px(px(6.0)).py(px(1.0)).rounded(px(4.0)).bg(rgb(theme.selected)).border_1().border_color(rgb(theme.border)).text_size(px(11.0)).child("Open")))
                 .child(
                     div()
                         .id(ElementId::from(("con-edit", idx)))
@@ -954,8 +1063,8 @@ impl App {
                         .items_center()
                         .justify_center()
                         .rounded(px(6.0))
-                        .text_color(rgb(MUTED))
-                        .hover(|s| s.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                        .text_color(rgb(theme.muted))
+                        .hover(move |s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.edit_connection_dialog(&eid, window, cx);
@@ -971,11 +1080,11 @@ impl App {
             }
         }
         if all.is_empty() && self.st.open.is_empty() {
-            list = list.child(div().px(px(14.0)).py(px(12.0)).text_color(rgb(MUTED)).child(if q.trim().is_empty() { "No saved connections yet.".to_string() } else { format!("No match. Press Enter to connect to “{}”.", q.trim()) }));
+            list = list.child(div().px(px(14.0)).py(px(12.0)).text_color(rgb(theme.muted)).child(if q.trim().is_empty() { "No saved connections yet.".to_string() } else { format!("No match. Press Enter to connect to “{}”.", q.trim()) }));
         }
 
         let action = |id: &'static str, text: &'static str, hint: SharedString| {
-            row_base(ElementId::from(id)).child(svg().path(match id { "act-new" => "ui/new.svg", "act-manage" => "ui/connections.svg", "act-getfile" => "ui/download.svg", "act-about" => "ui/info.svg", _ => "ui/settings.svg" }).size(px(18.0)).text_color(rgb(TEXT))).child(div().flex_1().child(text)).child(div().text_size(px(11.0)).text_color(rgb(MUTED)).child(hint))
+            row_base(ElementId::from(id)).child(svg().path(match id { "act-new" => "ui/new.svg", "act-manage" => "ui/connections.svg", "act-getfile" => "ui/download.svg", "act-about" => "ui/info.svg", _ => "ui/settings.svg" }).size(px(18.0)).text_color(rgb(theme.text))).child(div().flex_1().child(text)).child(div().text_size(px(11.0)).text_color(rgb(theme.muted)).child(hint))
         };
 
         div()
@@ -989,29 +1098,30 @@ impl App {
             .flex()
             .flex_col()
             .rounded(px(10.0))
-            .bg(rgb(SURFACE))
+            .bg(rgb(theme.surface))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(theme.border))
             .shadow_lg()
             .occlude()
             .child(div().p(px(10.0)).child(self.text_field("quick", Field::Quick, &self.quick, "Quick connect: search or enter a host name", false, cx)))
             .child(div().id("menu-list").flex_1().min_h_0().overflow_y_scroll().child(list))
-            .child(div().h(px(1.0)).bg(rgb(DIVIDER)).mt(px(6.0)))
+            .child(div().h(px(1.0)).bg(rgb(theme.divider)).mt(px(6.0)))
             .child(action("act-new", "New connection…", self.settings.shortcuts.label(Action::NewConnection).into()).on_click(cx.listener(|this, _, window, cx| this.new_connection_dialog(window, cx))))
             .child(action("act-manage", "Manage all connections…", self.settings.shortcuts.label(Action::ManageConnections).into()).on_click(cx.listener(|this, _, window, cx| this.open_manage(window, cx))))
             .child(action("act-getfile", "Get file from Mac…", "".into()).on_click(cx.listener(|this, _, window, cx| this.open_get_file(window, cx))))
             .child(action("act-settings", "Settings", self.settings.shortcuts.label(Action::Settings).into()).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))))
             .child(action("act-about", "About...", "".into()).on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx))))
-            .child(div().h(px(1.0)).bg(rgb(DIVIDER)))
+            .child(div().h(px(1.0)).bg(rgb(theme.divider)))
             .child(row_base(ElementId::from("act-exit"))
                 .debug_selector(|| "act-exit".into())
-                .child(svg().path("ui/exit.svg").size(px(18.0)).text_color(rgb(TEXT)))
+                .child(svg().path("ui/exit.svg").size(px(18.0)).text_color(rgb(theme.text)))
                 .child("Exit")
                 .on_click(cx.listener(|this, _, _, cx| this.quit(cx))))
     }
 
     /// With no session open, the boxes fill the window.
     fn start_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
         div()
             .id("start")
             .debug_selector(|| "start".into())
@@ -1027,7 +1137,7 @@ impl App {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .when(self.store.connections.is_empty(), |d| d.child(div().text_color(rgb(MUTED)).child("No saved connections yet.")))
+                    .when(self.store.connections.is_empty(), |d| d.child(div().text_color(rgb(theme.muted)).child("No saved connections yet.")))
                     .child(self.boxes(cx)),
             )
             .into_any_element()
@@ -1036,6 +1146,7 @@ impl App {
     /// A box for every saved connection: the live picture of an open one, otherwise its last
     /// screenshot. A dot marks the open ones, green once connected.
     fn boxes(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
         let mut cards = div().w_full().flex().flex_wrap().justify_center().gap(px(16.0)).p(px(24.0));
         for (i, c) in self.store.connections.iter().enumerate() {
             let s = self.sessions.get(&c.id);
@@ -1054,16 +1165,16 @@ impl App {
                     .debug_selector(move || format!("card-{i}"))
                     .w(px(244.0))
                     .rounded(px(10.0))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme.surface))
                     .border_2()
-                    .border_color(rgb(if current { ACCENT_DARK } else { BORDER }))
+                    .border_color(rgb(if current { theme.focus } else { theme.border }))
                     .cursor_pointer()
                     .overflow_hidden()
-                    .hover(|st| st.border_color(rgb(ACCENT_DARK)))
+                    .hover(move |st| st.border_color(rgb(theme.focus)))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_connection(&sid, window, cx)))
                     .child(div().w_full().h(px(137.0)).bg(rgb(0x000000)).flex().items_center().justify_center().child(match picture {
                         Some(image) => img(image).size_full().object_fit(ObjectFit::Contain).into_any_element(),
-                        None => svg().path("ui/connections.svg").size(px(40.0)).text_color(rgb(BORDER)).into_any_element(),
+                        None => svg().path("ui/connections.svg").size(px(40.0)).text_color(rgb(theme.border)).into_any_element(),
                     }))
                     .child(
                         div()
@@ -1071,9 +1182,9 @@ impl App {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .when_some(s, |d, s| d.child(div().debug_selector(move || format!("card-dot-{i}")).child(dot(status_color(&s.status)))))
+                            .when_some(s, |d, s| d.child(div().debug_selector(move || format!("card-dot-{i}")).child(dot(status_color(theme, &s.status)))))
                             .child(div().flex_1().min_w_0().truncate().child(c.display_name().to_string()))
-                            .child(div().flex_none().text_size(px(11.0)).text_color(rgb(MUTED)).child(note))
+                            .child(div().flex_none().text_size(px(11.0)).text_color(rgb(theme.muted)).child(note))
                             .child(
                                 div()
                                     .id(("card-edit", i))
@@ -1085,8 +1196,8 @@ impl App {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(6.0))
-                                    .text_color(rgb(MUTED))
-                                    .hover(|s| s.bg(rgb(BORDER)).text_color(rgb(TEXT)))
+                                    .text_color(rgb(theme.muted))
+                                    .hover(move |s| s.bg(rgb(theme.border)).text_color(rgb(theme.text)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         // Not a click on the box, which would connect.
                                         cx.stop_propagation();
@@ -1104,13 +1215,13 @@ impl App {
                 .h(px(137.0 + 40.0))
                 .rounded(px(10.0))
                 .border_2()
-                .border_color(rgb(BORDER))
+                .border_color(rgb(theme.border))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_color(rgb(MUTED))
-                .hover(|s| s.border_color(rgb(ACCENT_DARK)).text_color(rgb(TEXT)))
+                .text_color(rgb(theme.muted))
+                .hover(move |s| s.border_color(rgb(theme.focus)).text_color(rgb(theme.text)))
                 .on_click(cx.listener(|this, _, window, cx| this.new_connection_dialog(window, cx)))
                 .child("+  New connection"),
         )
@@ -1118,6 +1229,7 @@ impl App {
 
     /// The boxes over the current session.
     fn switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         div()
             .id("switcher")
             .debug_selector(|| "switcher".into())
@@ -1126,7 +1238,7 @@ impl App {
             .left_0()
             .right_0()
             .bottom_0()
-            .bg(rgba(0x010409E6))
+            .bg(rgb(theme.bg_chrome).alpha(0.92))
             .occlude()
             .overflow_y_scroll()
             .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx)))
@@ -1135,8 +1247,9 @@ impl App {
 
     /// "Find computers": what Bonjour has found so far. Clicking one fills in the host name.
     fn discovery_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
         let Some(d) = &self.discover else { return div().into_any_element() };
-        let mut list = div().id("discover-list").flex().flex_col().h(px(300.0)).overflow_y_scroll().rounded(px(6.0)).border_1().border_color(rgb(BORDER)).bg(rgb(BG_CHROME));
+        let mut list = div().id("discover-list").flex().flex_col().h(px(300.0)).overflow_y_scroll().rounded(px(6.0)).border_1().border_color(rgb(theme.border)).bg(rgb(theme.bg_chrome));
         for (i, f) in d.found.iter().enumerate() {
             let sel = i == d.sel;
             let addr = match f.ip {
@@ -1155,12 +1268,12 @@ impl App {
                     .gap(px(10.0))
                     .cursor_pointer()
                     .border_b_1()
-                    .border_color(rgb(DIVIDER))
-                    .when(sel, |r| r.bg(rgb(SELECTED)))
-                    .hover(|s| s.bg(rgb(SELECTED)))
+                    .border_color(rgb(theme.divider))
+                    .when(sel, |r| r.bg(rgb(theme.selected)))
+                    .hover(move |s| s.bg(rgb(theme.selected)))
                     .on_click(cx.listener(move |this, _, window, cx| this.pick_discovered(i, window, cx)))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().child(f.name.clone())).child(div().truncate().text_size(px(12.0)).text_color(rgb(MUTED)).child(addr)))
-                    .child(div().flex_none().px(px(6.0)).py(px(1.0)).rounded(px(4.0)).border_1().border_color(rgb(BORDER)).text_size(px(11.0)).text_color(rgb(MUTED)).child(match f.source {
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().child(f.name.clone())).child(div().truncate().text_size(px(12.0)).text_color(rgb(theme.muted)).child(addr)))
+                    .child(div().flex_none().px(px(6.0)).py(px(1.0)).rounded(px(4.0)).border_1().border_color(rgb(theme.border)).text_size(px(11.0)).text_color(rgb(theme.muted)).child(match f.source {
                         crate::discover::Source::Bonjour => f.kind.label().to_string(),
                         crate::discover::Source::Tailscale => format!("{} · Tailscale", f.kind.label()),
                     })),
@@ -1173,7 +1286,7 @@ impl App {
                 None if searching => "Searching…".into(),
                 None => "No computers found. Macs on this network appear when Screen Sharing or Remote Management is turned on in System Settings › General › Sharing. Computers on your tailnet appear when they accept VNC (port 5900) or Remote Desktop (port 3389).".into(),
             };
-            list = list.child(div().p(px(16.0)).text_color(rgb(if d.error.is_some() { DANGER } else { MUTED })).child(msg));
+            list = list.child(div().p(px(16.0)).text_color(rgb(if d.error.is_some() { theme.danger } else { theme.muted })).child(msg));
         }
         let status = if d.error.is_some() || d.found.is_empty() {
             String::new()
@@ -1201,15 +1314,15 @@ impl App {
                     .w(px(520.0))
                     .max_w_full()
                     .rounded(px(12.0))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme.surface))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme.border))
                     .shadow_lg()
                     .flex()
                     .flex_col()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(div().px(px(20.0)).pt(px(16.0)).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child("Find computers"))
-                    .child(div().px(px(20.0)).pt(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Computers on this network or your Tailscale network offering Screen Sharing, VNC or Remote Desktop. Choose one to use its name."))
+                    .child(div().px(px(20.0)).pt(px(4.0)).text_size(px(12.0)).text_color(rgb(theme.muted)).child("Computers on this network or your Tailscale network offering Screen Sharing, VNC or Remote Desktop. Choose one to use its name."))
                     .child(div().px(px(20.0)).py(px(12.0)).child(list))
                     .child(
                         div()
@@ -1219,16 +1332,17 @@ impl App {
                             .px(px(20.0))
                             .py(px(14.0))
                             .border_t_1()
-                            .border_color(rgb(DIVIDER))
-                            .child(div().flex_1().text_size(px(12.0)).text_color(rgb(MUTED)).child(status))
-                            .child(secondary_btn("discover-again", "Search again").on_click(cx.listener(|this, _, window, cx| this.open_discovery(window, cx))))
-                            .child(secondary_btn("discover-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close_discovery(window, cx)))),
+                            .border_color(rgb(theme.divider))
+                            .child(div().flex_1().text_size(px(12.0)).text_color(rgb(theme.muted)).child(status))
+                            .child(secondary_btn(theme, "discover-again", "Search again").on_click(cx.listener(|this, _, window, cx| this.open_discovery(window, cx))))
+                            .child(secondary_btn(theme, "discover-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close_discovery(window, cx)))),
                     ),
             )
             .into_any_element()
     }
 
     fn dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let Some(form) = &self.form else { return div().into_any_element() };
         let d = &form.draft;
         let tab_btn = |id: &'static str, text: &'static str, t: DialogTab, cx: &mut Context<Self>| {
@@ -1241,8 +1355,8 @@ impl App {
                 .items_center()
                 .cursor_pointer()
                 .border_b_2()
-                .border_color(rgb(if sel { ACCENT_DARK } else { SURFACE }))
-                .text_color(rgb(if sel { TEXT } else { MUTED }))
+                .border_color(rgb(if sel { theme.focus } else { theme.surface }))
+                .text_color(rgb(if sel { theme.text } else { theme.muted }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.pick = None;
                     if let Some(f) = &mut this.form {
@@ -1252,7 +1366,7 @@ impl App {
                 }))
                 .child(text)
         };
-        let row = |label: &str, control: AnyElement| div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(label))).child(div().flex_1().min_w_0().child(control));
+        let row = |label: &str, control: AnyElement| div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(theme, label))).child(div().flex_1().min_w_0().child(control));
 
         let body: AnyElement = match form.tab {
             DialogTab::General => {
@@ -1266,15 +1380,15 @@ impl App {
                         .items_center()
                         .cursor_pointer()
                         .rounded(px(4.0))
-                        .bg(rgb(if sel { ACCENT } else { BG_CHROME }))
-                        .text_color(rgb(if sel { 0xFFFFFF } else { TEXT }))
+                        .bg(rgb(if sel { theme.accent } else { theme.bg_chrome }))
+                        .text_color(rgb(if sel { 0xFFFFFF } else { theme.text }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_protocol(p);
                             cx.notify();
                         }))
                         .child(p.label())
                 };
-                let mut segs = div().flex().gap(px(2.0)).p(px(2.0)).rounded(px(6.0)).border_1().border_color(rgb(BORDER)).w_auto();
+                let mut segs = div().flex().gap(px(2.0)).p(px(2.0)).rounded(px(6.0)).border_1().border_color(rgb(theme.border)).w_auto();
                 for p in Proto::ALL {
                     segs = segs.child(seg(p, cx));
                 }
@@ -1302,10 +1416,10 @@ impl App {
                                     .rounded(px(6.0))
                                     .cursor_pointer()
                                     .border_1()
-                                    .border_color(rgb(BORDER))
-                                    .hover(|s| s.bg(rgb(SELECTED)))
+                                    .border_color(rgb(theme.border))
+                                    .hover(move |s| s.bg(rgb(theme.selected)))
                                     .on_click(cx.listener(|this, _, window, cx| this.open_discovery(window, cx)))
-                                    .child(svg().path("ui/search.svg").size(px(16.0)).text_color(rgb(TEXT))),
+                                    .child(svg().path("ui/search.svg").size(px(16.0)).text_color(rgb(theme.text))),
                             )
                             .into_any_element(),
                     ))
@@ -1332,7 +1446,7 @@ impl App {
                 .child(row("When the remote PC has more monitors than this PC", self.cycle("d-multi", &MultiMonitor::ALL, d.multi_monitor, MultiMonitor::label, |c, v| c.multi_monitor = v, cx).into_any_element()))
                 .when(d.proto == Proto::Apple, |col| {
                     col.child(self.check("d-virtual", "Offer a virtual display after connecting", d.virtual_display, |c, v| c.virtual_display = v, cx))
-                        .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child("Keep this off to view the Mac's existing windows. A virtual display may open an empty desktop."))
+                        .child(div().text_size(px(12.0)).text_color(rgb(theme.muted)).child("Keep this off to view the Mac's existing windows. A virtual display may open an empty desktop."))
                         .when(d.virtual_display, |col| {
                             col.child(row("Virtual displays", self.cycle("d-virtual-count", &[1u8, 2], d.virtual_displays.clamp(1, 2), |n| if n == 2 { "2 (shown as monitors 1 and 2)" } else { "1" }, |c, v| c.virtual_displays = v, cx).into_any_element()))
                         })
@@ -1372,17 +1486,17 @@ impl App {
                     .w(px(640.0))
                     .max_w_full()
                     .rounded(px(12.0))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme.surface))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme.border))
                     .shadow_lg()
                     .flex()
                     .flex_col()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(div().px(px(20.0)).pt(px(16.0)).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(if form.is_new { "New connection" } else { "Edit connection" }))
-                    .child(div().flex().px(px(12.0)).mt(px(8.0)).border_b_1().border_color(rgb(DIVIDER)).child(tab_btn("t-gen", "General", DialogTab::General, cx)).child(tab_btn("t-disp", "Display", DialogTab::Display, cx)).child(tab_btn("t-local", "Local resources", DialogTab::Local, cx)))
+                    .child(div().flex().px(px(12.0)).mt(px(8.0)).border_b_1().border_color(rgb(theme.divider)).child(tab_btn("t-gen", "General", DialogTab::General, cx)).child(tab_btn("t-disp", "Display", DialogTab::Display, cx)).child(tab_btn("t-local", "Local resources", DialogTab::Local, cx)))
                     .child(div().px(px(20.0)).py(px(12.0)).min_h(px(400.0)).child(body))
-                    .children(form.error.clone().map(|e| div().px(px(20.0)).pb(px(8.0)).text_color(rgb(DANGER)).child(e)))
+                    .children(form.error.clone().map(|e| div().px(px(20.0)).pb(px(8.0)).text_color(rgb(theme.danger)).child(e)))
                     .child(
                         div()
                             .flex()
@@ -1391,18 +1505,19 @@ impl App {
                             .px(px(20.0))
                             .py(px(14.0))
                             .border_t_1()
-                            .border_color(rgb(DIVIDER))
-                            .when(!form.is_new, |d| d.child(div().id("btn-delete").h(px(32.0)).px(px(14.0)).flex().items_center().rounded(px(6.0)).cursor_pointer().text_color(rgb(DANGER)).hover(|s| s.bg(rgb(SELECTED))).on_click(cx.listener(|this, _, window, cx| this.delete_from_form(window, cx))).child("Delete")))
+                            .border_color(rgb(theme.divider))
+                            .when(!form.is_new, |d| d.child(div().id("btn-delete").h(px(32.0)).px(px(14.0)).flex().items_center().rounded(px(6.0)).cursor_pointer().text_color(rgb(theme.danger)).hover(move |s| s.bg(rgb(theme.selected))).on_click(cx.listener(|this, _, window, cx| this.delete_from_form(window, cx))).child("Delete")))
                             .child(div().flex_1())
-                            .child(secondary_btn("btn-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
-                            .child(secondary_btn("btn-save", "Save").on_click(cx.listener(|this, _, window, cx| this.save_form(false, window, cx))))
-                            .child(primary_btn("btn-save-connect", "Save & connect").on_click(cx.listener(|this, _, window, cx| this.save_form(true, window, cx)))),
+                            .child(secondary_btn(theme, "btn-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
+                            .child(secondary_btn(theme, "btn-save", "Save").on_click(cx.listener(|this, _, window, cx| this.save_form(false, window, cx))))
+                            .child(primary_btn(theme, "btn-save-connect", "Save & connect").on_click(cx.listener(|this, _, window, cx| this.save_form(true, window, cx)))),
                     ),
             )
             .into_any_element()
     }
 
     fn password_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let Some(p) = &self.pw else { return div().into_any_element() };
         let host = self.store.get(&p.conn_id).map(|c| c.display_name().to_string()).unwrap_or_default();
         div()
@@ -1423,20 +1538,20 @@ impl App {
                     .debug_selector(|| "pw".into())
                     .w(px(420.0))
                     .rounded(px(12.0))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme.surface))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme.border))
                     .shadow_lg()
                     .p(px(20.0))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(if p.error.is_some() { format!("Could not sign in to {host}") } else { format!("Sign in to {host}") }))
-                    .children(p.error.clone().map(|e| div().text_color(rgb(DANGER)).child(e)))
-                    .children(p.error.as_ref().map(|_| div().text_size(px(12.0)).text_color(rgb(MUTED)).child("Enter a different user name or password to try again.")))
-                    .child(label_text("User name (Apple Screen Sharing needs one)"))
+                    .children(p.error.clone().map(|e| div().text_color(rgb(theme.danger)).child(e)))
+                    .children(p.error.as_ref().map(|_| div().text_size(px(12.0)).text_color(rgb(theme.muted)).child("Enter a different user name or password to try again.")))
+                    .child(label_text(theme, "User name (Apple Screen Sharing needs one)"))
                     .child(self.text_field("pw-user", Field::PwUser, &p.user, "User name", false, cx))
-                    .child(label_text("Password"))
+                    .child(label_text(theme, "Password"))
                     .child(self.password_field("pw-pass", Field::PwPass, &p.pass, "Password", p.revealed, |a| if let Some(p) = a.pw.as_mut() { p.revealed = !p.revealed }, cx))
                     .child(
                         div()
@@ -1453,13 +1568,13 @@ impl App {
                                     .flex_none()
                                     .rounded(px(4.0))
                                     .border_1()
-                                    .border_color(rgb(if p.save { ACCENT } else { BORDER }))
-                                    .bg(rgb(if p.save { ACCENT } else { SURFACE }))
+                                    .border_color(rgb(if p.save { theme.accent } else { theme.border }))
+                                    .bg(rgb(if p.save { theme.accent } else { theme.surface }))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(11.0))
-                                    .text_color(rgb(TEXT))
+                                    .text_color(rgb(theme.text))
                                     .when(p.save, |d| d.child("✓")),
                             )
                             .child(div().child("Save password in the credential vault"))
@@ -1476,14 +1591,15 @@ impl App {
                             .justify_end()
                             .gap(px(8.0))
                             .mt(px(6.0))
-                            .child(secondary_btn("pw-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.cancel_password(window, cx))))
-                            .child(primary_btn("pw-ok", "Connect").on_click(cx.listener(|this, _, window, cx| this.submit_password(window, cx)))),
+                            .child(secondary_btn(theme, "pw-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.cancel_password(window, cx))))
+                            .child(primary_btn(theme, "pw-ok", "Connect").on_click(cx.listener(|this, _, window, cx| this.submit_password(window, cx)))),
                     ),
             )
             .into_any_element()
     }
 
     fn get_file_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
         let Some((path, problem)) = &self.get_file else { return div().into_any_element() };
         div()
             .id("gf-scrim")
@@ -1503,28 +1619,28 @@ impl App {
                     .debug_selector(|| "gf".into())
                     .w(px(480.0))
                     .rounded(px(12.0))
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(theme.surface))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(theme.border))
                     .shadow_lg()
                     .p(px(20.0))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child("Get file from Mac"))
-                    .child(label_text("Path of the file or folder on the Mac"))
-                    .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child("Type a file name (looked for on the Mac's Desktop, Documents and Downloads) or a full path. Or copy a file in Finder on the Mac with Cmd+C and click Get."))
+                    .child(label_text(theme, "Path of the file or folder on the Mac"))
+                    .child(div().text_size(px(12.0)).text_color(rgb(theme.muted)).child("Type a file name (looked for on the Mac's Desktop, Documents and Downloads) or a full path. Or copy a file in Finder on the Mac with Cmd+C and click Get."))
                     .child(self.text_field("gf-path", Field::GetPath, path, "neopass.txt or /Users/name/Documents/report.pdf", false, cx))
-                    .children(problem.clone().map(|e| div().text_color(rgb(DANGER)).text_size(px(12.0)).child(e)))
-                    .child(div().text_size(px(12.0)).text_color(rgb(MUTED)).child(format!("It is saved in {}. Change that folder in Settings.", self.settings.download_path().display())))
+                    .children(problem.clone().map(|e| div().text_color(rgb(theme.danger)).text_size(px(12.0)).child(e)))
+                    .child(div().text_size(px(12.0)).text_color(rgb(theme.muted)).child(format!("It is saved in {}. Change that folder in Settings.", self.settings.download_path().display())))
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap(px(8.0))
                             .mt(px(6.0))
-                            .child(secondary_btn("gf-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
-                            .child(primary_btn("gf-ok", "Get file").on_click(cx.listener(|this, _, window, cx| this.submit_get_file(window, cx)))),
+                            .child(secondary_btn(theme, "gf-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx))))
+                            .child(primary_btn(theme, "gf-ok", "Get file").on_click(cx.listener(|this, _, window, cx| this.submit_get_file(window, cx)))),
                     ),
             )
             .into_any_element()
@@ -1549,6 +1665,11 @@ impl App {
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Resolve the palette from the appearance choice (forced, or the OS's own
+        // for "System") and keep the native window chrome in step with it.
+        self.theme = self.resolved_theme(window);
+        self.sync_window_appearance(cx);
+        let theme = self.theme;
         // Remote area = window minus the chrome that is currently visible.
         crate::menus::refresh(self, cx);
         // On macOS the toolbar can be turned off in favour of the menu bar.
@@ -1586,7 +1707,10 @@ impl Render for App {
             .flex_1()
             .min_h_0()
             .relative()
-            .bg(rgb(0x000000))
+            // The window colour behind the remote picture (the picture's own
+            // branches paint black letterboxing where they need it), so the
+            // start screen and connecting/failed screens sit on the OS colour.
+            .bg(rgb(theme.bg_chrome))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 if let Some(s) = &mut this.shortcuts {
@@ -1617,7 +1741,7 @@ impl Render for App {
             .child(crate::app::held_mouse(cx.entity().downgrade(), |this, _, pos, b, d| this.held_pointer(pos, b, d)))
             .when(!self.st.pinned && bar, |d| d.child(self.pull_tab(cx)))
             .when(!self.st.pinned && bar && self.pull_drag.is_some(), |d| d.child(self.pull_drag_overlay(cx)))
-            .when_some(self.active_session().and_then(|s| s.file_note.as_ref()), |d, n| d.child(Self::file_note(n, cx)))
+            .when_some(self.active_session().and_then(|s| s.file_note.as_ref()), |d, n| d.child(Self::file_note(theme, n, cx)))
             .when(view == View::Idle && self.active_session().map_or(false, |s| s.status == Status::Connected && s.virtual_pending.is_some()), |d| d.child(self.virtual_banner(cx)))
             .when(view == View::Menu, |d| {
                 d.child(
@@ -1647,8 +1771,8 @@ impl Render for App {
             .flex_col()
             .rounded(px(corner))
             .overflow_hidden()
-            .bg(rgb(BG_CHROME))
-            .text_color(rgb(TEXT))
+            .bg(rgb(theme.bg_chrome))
+            .text_color(rgb(theme.text))
             .text_size(px(13.0))
             .when_some(self.font.clone(), |d, f| d.font_family(f))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key_down(ev, window, cx)))
@@ -1742,6 +1866,9 @@ impl AssetSource for Assets {
             "ui/search.svg" => Some(include_bytes!("../assets/ui/search.svg").as_slice().into()),
             "ui/eye.svg" => Some(include_bytes!("../assets/ui/eye.svg").as_slice().into()),
             "ui/eye-off.svg" => Some(include_bytes!("../assets/ui/eye-off.svg").as_slice().into()),
+            "ui/sun.svg" => Some(include_bytes!("../assets/ui/sun.svg").as_slice().into()),
+            "ui/moon.svg" => Some(include_bytes!("../assets/ui/moon.svg").as_slice().into()),
+            "ui/appearance.svg" => Some(include_bytes!("../assets/ui/appearance.svg").as_slice().into()),
             _ => None,
         })
     }
