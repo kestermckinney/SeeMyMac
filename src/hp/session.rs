@@ -525,6 +525,9 @@ impl Ctx {
             f.name = self.name.clone();
             f.version += 1;
             f.published = Some(Instant::now());
+            if let Some(timing) = f.timing.as_mut() {
+                timing.decoded(None);
+            }
             f.halved = pic.scale > 1;
             f.whole_frames = true;
             f.wake();
@@ -583,6 +586,8 @@ fn video_loop(ctx: Arc<Ctx>, packets: Receiver<(Instant, Vec<u8>)>, start: Start
                 let (n, mean, worst) = d.take_latency();
                 log::debug!("HP HEVC: {n} pictures, decoding latency mean {} ms, worst {} ms", mean.as_millis(), worst.as_millis());
             }
+            let (converted, conversion) = super::decode::take_conversion_time();
+            log::debug!("HP conversion: {converted} pictures converted to BGRA, mean {:.2} ms", conversion.as_secs_f64() * 1000.0);
             stats_at = Instant::now();
             (n_pkts, n_pics, max_age, decoding) = (0, 0, Duration::ZERO, Duration::ZERO);
         }
@@ -1164,6 +1169,13 @@ pub fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, fb2: Option<&Arc<Mutex<Fr
             let mut packets = collector.finish();
             let packets2 = collector2.map_or(vec![], Collector::finish);
             let neg = neg?;
+            if crate::session_timing::enabled() {
+                for fb in std::iter::once(fb).chain(fb2) {
+                    if let Some(timing) = fb.lock().unwrap().timing.as_mut() {
+                        timing.authenticated();
+                    }
+                }
+            }
             if neg.canvas.0 == 0 {
                 log::warn!("HP: the Mac never reported a video canvas");
             }

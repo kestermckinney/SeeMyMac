@@ -14,7 +14,7 @@ struct SessionView: View {
     /// Trackpad mode (a pointer moved like a laptop's) rather than touch mode; kept for
     /// every Mac and between launches.
     @AppStorage("trackpadMode") private var trackpad = false
-    /// The stats overlay: decoder, pictures per second, decode time, lag.
+    /// Leave the overlay preference in the same place across launches.
     @AppStorage("showStats") private var showStats = false
     @State private var askingPassword = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -31,9 +31,10 @@ struct SessionView: View {
                 // Full screen it also goes under the (hidden) bars and past the safe areas.
                 .ignoresSafeArea(.container, edges: fullScreen ? .all : [.horizontal, .bottom])
             status
+        }
+        .overlay(alignment: .topLeading) {
             if showStats, case .connected = session.phase {
-                StatsOverlay(stats: session.stats, shown: session.shownPerSecond, size: session.size)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                StatsOverlay(session: session)
                     .padding(8)
                     .allowsHitTesting(false)
             }
@@ -173,11 +174,11 @@ struct SessionView: View {
     }
 }
 
-/// How the picture is keeping up: what decodes it, how fast, and how far behind.
+/// Observe diagnostics in the overlay so interval updates do not invalidate RemoteScreen.
 struct StatsOverlay: View {
-    let stats: SmmStats
-    let shown: Double
-    let size: CGSize
+    let session: RemoteSession
+
+    private var stats: SmmStats { session.stats }
 
     private var decoder: String {
         switch stats.decoder {
@@ -186,7 +187,7 @@ struct StatsOverlay: View {
         case Int32(SMM_DECODER_HEVC_SOFTWARE): "HEVC · software"
         case Int32(SMM_DECODER_H264_GPU): "H.264 · GPU"
         case Int32(SMM_DECODER_HEVC_GPU): "HEVC · GPU"
-        default: "—"
+        default: "Unknown"
         }
     }
 
@@ -195,18 +196,23 @@ struct StatsOverlay: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(decoder).bold()
-            Text("\(Int(size.width))×\(Int(size.height))")
-            Text(String(format: "%.1f decoded/s · %.0f shown/s", stats.pictures_per_sec, shown))
-            Text(String(format: "decode %.1f ms (worst %.1f)", stats.decode_ms, stats.decode_ms_max))
+            Text("Session stats").bold()
+            Text("\(decoder) · \(Int(session.size.width))×\(Int(session.size.height))")
+            if !ScreenRenderer.traceFrames {
+                Text("Set SEEMYMAC_SESSION_TIMING=1 and relaunch to collect timings.")
+            }
+            Text(session.diagnosticsText)
             if streamed {
-                Text(String(format: "behind %.0f ms · backlogs dropped %u", stats.behind_ms, stats.dropped))
+                let behind = stats.pictures_per_sec > 0 ? String(format: "%.0f ms", stats.behind_ms) : "Unknown"
+                Text("Behind \(behind) · Backlogs dropped \(stats.dropped)")
                     .foregroundStyle(stats.dropped > 0 || stats.behind_ms > 200 ? .orange : .white)
             }
         }
         .font(.caption.monospacedDigit())
         .foregroundStyle(.white)
         .padding(8)
-        .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+        .onAppear { session.setStatsVisible(true) }
+        .onDisappear { session.setStatsVisible(false) }
     }
 }

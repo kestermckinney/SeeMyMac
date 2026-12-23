@@ -19,6 +19,8 @@ pub mod auth;
 pub mod clipboard;
 pub mod crypto;
 pub mod decode;
+#[cfg(target_os = "windows")]
+pub mod winvideo;
 pub mod filecopy;
 pub mod negotiate;
 pub mod net;
@@ -59,10 +61,11 @@ pub struct Config {
 pub fn connect(cfg: Config) -> Handle {
     let (ev_tx, ev_rx) = channel();
     let (in_tx, in_rx) = channel();
-    let fb = Arc::new(Mutex::new(Framebuffer::default()));
+    let timing = crate::session_timing::attempt("hp");
+    let fb = Arc::new(Mutex::new(Framebuffer { timing: timing.map(|attempt| attempt.stream(0)), ..Framebuffer::default() }));
     let closer: Closer = Arc::new(Mutex::new(None));
     let mut handle = Handle::from_parts(ev_rx, fb.clone(), in_tx, closer.clone());
-    let fb2 = (cfg.virtual_displays >= 2).then(|| Arc::new(Mutex::new(Framebuffer::default())));
+    let fb2 = (cfg.virtual_displays >= 2).then(|| Arc::new(Mutex::new(Framebuffer { timing: timing.map(|attempt| attempt.stream(1)), ..Framebuffer::default() })));
     handle.fb2 = fb2.clone();
     std::thread::Builder::new()
         .name(format!("hp-{}", cfg.host))
@@ -146,6 +149,7 @@ fn demo(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, fb2: Option<&Arc<Mutex<Frame
                 f.whole_frames = true;
             }
             f.version += 1;
+            f.record_decoded(None);
             f.wake();
         };
         if let (true, Some(fb2)) = (dual, fb2) {

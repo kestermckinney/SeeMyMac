@@ -6,10 +6,12 @@ attaches them to a GitHub release with the file names the in-app updater expects
 | Job | Runner | Output |
 | --- | --- | --- |
 | `flatpak` | `ubuntu-latest` in the `flatpak-github-actions:freedesktop-25.08` container | `SeeMyMac.flatpak` (signed) |
-| `windows` | `windows-2022` | `SeeMyMac-X.Y.Z-setup.exe` (ARM64 and x86, unsigned) |
+| `windows` | `windows-2022` | `SeeMyMac-X.Y.Z-setup.exe` (ARM64, x64 and x86, unsigned) |
 | `macos` | `macos-15` | `SeeMyMac-X.Y.Z-macOS.zip` and `.pkg` (signed, notarized, stapled) |
 | `release` | `ubuntu-latest` | creates the release from `packaging/RELEASE_NOTES.md` and attaches the files |
 | `pages` | `ubuntu-latest` | publishes the signed Flatpak repository to GitHub Pages |
+
+The same tag builds the App Store and Microsoft Store packages; see [STORES.md](STORES.md).
 
 The `flatpak` job also exports a signed OSTree repository. After the release is created,
 the `pages` job publishes it, with `packaging/linux/seemymac.flatpakrepo` and the icon, at
@@ -35,9 +37,10 @@ installers and an unsigned Flatpak as workflow artifacts. Tag runs sign the Flat
 
 ## Cutting a release
 
-1. Update `version` in `Cargo.toml` and `<releases>` in
+1. Update `version` in `Cargo.toml` and `ios/core/Cargo.toml` (and `Cargo.lock`),
+   `MARKETING_VERSION` in `ios/project.yml`, and `<releases>` in
    `packaging/linux/io.github.kestermckinney.SeeMyMac.metainfo.xml`, and write
-   `packaging/RELEASE_NOTES.md`.
+   `packaging/RELEASE_NOTES.md` and `packaging/ci/STORE_WHATS_NEW.txt`.
 2. Commit and push, then tag `vX.Y.Z` on that commit and push the tag. The tag must
    match `version` in `Cargo.toml`; each job checks it.
 3. If a job fails, fix the cause and re-run it. To replace a file on a release that
@@ -73,13 +76,13 @@ installed users trust the published one.
 ### Windows
 
 On a Windows PC with the tools listed under *Building* in the README (Inno Setup 6, NASM,
-LLVM/Clang, and Visual Studio's C++ tools for ARM64 and x86):
+LLVM/Clang, and Visual Studio's C++ tools for ARM64 and x64/x86):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\build-installers.ps1
 ```
 
-The two optimized builds take about 45 minutes each. `packaging/ci/build-windows.ps1`
+The three optimized builds take about 45 minutes each. `packaging/ci/build-windows.ps1`
 installs those tools on a fresh runner and then runs the same script.
 
 ### macOS

@@ -1,0 +1,3 @@
+SeeMyMac 1.0.0
+
+The first release of SeeMyMac on the App Store. View and control your Mac, Windows and Linux computers.

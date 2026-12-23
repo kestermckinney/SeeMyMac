@@ -6,9 +6,9 @@ SeeMyMac is a cross-platform screen sharing application built with Rust and GPUI
 
 ### Windows
 
-Download `SeeMyMac-<version>-setup.exe`. The one installer works on every Windows PC: it installs the native ARM64 build on ARM-based PCs and the 32-bit x86 build on Intel and AMD PCs.
+Download `SeeMyMac-<version>-setup.exe`. The one installer works on every Windows PC: it installs the native ARM64 build on ARM-based PCs, the x64 build on 64-bit Intel and AMD PCs, and the 32-bit x86 build on 32-bit Windows. Installing over an earlier x86 copy on a 64-bit PC replaces it with the x64 build and keeps your saved connections, passwords and settings.
 
-Run the installer, follow the prompts, and open **SeeMyMac** from the Start menu. The installers are unsigned. A Windows installer is not currently published by the release pipeline; to create one locally, follow the [Windows build instructions](#building) below. Debug installers have `-debug-setup.exe` in their names.
+Run the installer, follow the prompts, and open **SeeMyMac** from the Start menu. The installers are unsigned. To create one locally, follow the [Windows build instructions](#building) below. Debug installers have `-debug-setup.exe` in their names.
 
 ### macOS
 
@@ -171,6 +171,8 @@ The probe checks the connection and sign-in, the first picture, input (the serve
 clipboard both ways, file copy both ways (with a checksum), audio, and a desktop resize. Drive and printer redirection and multi-monitor
 layouts are not covered by this server; test those against a Windows host.
 
+The server sends the whole screen every 100 ms. With `RDP_TEST_SPARSE=1` it sends only the band the moving square crossed after the first picture, as servers that send dirty rectangles do; with `SEEMYMAC_SESSION_TIMING=1` the probe then reports far fewer bytes copied per update. `RDP_TEST_INTERVAL_MS` sets the time between pictures (100 ms by default), for example 4 to send faster than the display refreshes.
+
 ## Apple High Performance Protocol
 
 SeeMyMac speaks both standard VNC and Apple's High Performance (HP) Screen Sharing.
@@ -272,14 +274,14 @@ The script finds the Windows SDK's `fxc.exe` shader compiler for GPUI. Use
 `-Release` for an optimized build, or omit `-Test` to build without tests.
 
 To build Windows installers, install Inno Setup 6, NASM (`winget install NASM.NASM`, needed for the x86 build) and LLVM/Clang in addition to
-the Rust MSVC toolchain and Visual Studio C++ tools (including the ARM64 and x86
+the Rust MSVC toolchain and Visual Studio C++ tools (including the ARM64 and x64/x86
 target tools and Windows SDK). Then run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tools\build-installers.ps1
 ```
 
-This builds SeeMyMac for ARM64 and 32-bit x86 and packs both into one installer,
+This builds SeeMyMac for ARM64, x64 and 32-bit x86 and packs all three into one installer,
 `target\installers\SeeMyMac-<version>-setup.exe`, which installs the build that
 matches the PC's processor. Add `-Debug` for a debug installer
 (`-debug-setup.exe`). The installers are unsigned; signing is

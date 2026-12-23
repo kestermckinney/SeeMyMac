@@ -112,7 +112,9 @@ impl Config {
 pub fn connect(cfg: Config) -> Handle {
     let (ev_tx, ev_rx) = channel();
     let (in_tx, in_rx) = channel();
-    let fb = Arc::new(Mutex::new(Framebuffer::default()));
+    let timing = crate::session_timing::attempt("rdp").map(|attempt| attempt.stream(0));
+    let trace = timing.is_some();
+    let fb = Arc::new(Mutex::new(Framebuffer { timing, ..Framebuffer::default() }));
     let closer: Closer = Arc::new(Mutex::new(None));
     let handle = Handle::from_parts(ev_rx, fb.clone(), in_tx, closer.clone());
     std::thread::Builder::new()
@@ -123,7 +125,7 @@ pub fn connect(cfg: Config) -> Handle {
                 let st = stopping.clone();
                 *closer.lock().unwrap() = Some(Box::new(move || st.store(true, Ordering::SeqCst)));
             }
-            let result = run(&cfg, &fb, &stopping, in_rx, &ev_tx);
+            let result = run(&cfg, &fb, trace, &stopping, in_rx, &ev_tx);
             let event = if stopping.load(Ordering::SeqCst) {
                 Event::Disconnected(None)
             } else {
@@ -488,7 +490,7 @@ fn sign_in_error(host: &str, e: &connector::ConnectorError) -> anyhow::Error {
     }
 }
 
-fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, inputs: Receiver<Input>, ev: &Sender<Event>) -> Result<Option<String>> {
+fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, trace: bool, stopping: &Arc<AtomicBool>, inputs: Receiver<Input>, ev: &Sender<Event>) -> Result<Option<String>> {
     let (clip_tx, clip_rx) = channel::<ClipboardMessage>();
     let clip_state = Arc::new(Mutex::new(ClipState { download_dir: cfg.download_dir.clone(), ..ClipState::default() }));
 
@@ -517,6 +519,9 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
         let mut image = DecodedImage::new(PixelFormat::BgrA32, res.desktop_size.width, res.desktop_size.height);
         {
             let mut f = fb.lock().unwrap();
+            if let Some(timing) = f.timing.as_mut() {
+                timing.authenticated();
+            }
             f.resize(w, h);
             f.bgra = vec![0; (w * h * 4) as usize];
             f.name = cfg.host.clone();
@@ -545,7 +550,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
 
         let mut keys = Keys::default();
         let mut mouse = Mouse::default();
-        let mut dirty: Option<Rect> = None;
+        let mut dirty = Damage::default();
         let mut last_publish = Instant::now();
         let mut want_size: Option<(u32, u32)> = None;
         let mut last_resize = Instant::now();
@@ -670,6 +675,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
                 redirect = Some(Box::new(p));
                 continue 'session;
             }
+            let processing = trace.then(Instant::now);
             let outs = match stage_.process(&mut image, action, &payload, framed.last_read_at()) {
                 Ok(o) => o,
                 // GNOME Remote Desktop sends on dynamic channels the client declined (telemetry,
@@ -680,12 +686,20 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
                 }
                 Err(e) => return Err(anyhow!("session error: {e}")),
             };
+            if let Some(start) = processing {
+                if outs.iter().any(|out| matches!(out, ActiveStageOutput::GraphicsUpdate(_))) {
+                    let elapsed = start.elapsed();
+                    if let Some(timing) = fb.lock().unwrap().timing.as_mut() {
+                        timing.decoded(Some(elapsed));
+                    }
+                }
+            }
             for out in outs {
                 match out {
                     ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).context("write to the server")?,
                     ActiveStageOutput::GraphicsUpdate(r) => {
                         let r = Rect { l: u32::from(r.left), t: u32::from(r.top), r: u32::from(r.right), b: u32::from(r.bottom) };
-                        dirty = Some(dirty.map_or(r, |d| d.union(r)));
+                        dirty.add(r);
                     }
                     ActiveStageOutput::MonitorLayout(mons) => {
                         let mut f = fb.lock().unwrap();
@@ -720,7 +734,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
                                 f.bgra = vec![0; (w * h * 4) as usize];
                                 f.screens.clear();
                                 f.version += 1;
-                                dirty = Some(Rect { l: 0, t: 0, r: w - 1, b: h - 1 });
+                                dirty.reset(w, h);
                                 drop(f);
                                 framed.get_inner_mut().0.sock.set_read_timeout(Some(POLL))?;
                                 for f in sync_locks(&mut stage_, &mut image)? {
@@ -754,7 +768,7 @@ fn run(cfg: &Config, fb: &Arc<Mutex<Framebuffer>>, stopping: &Arc<AtomicBool>, i
                 f.resize(w, h);
                 f.screens.retain(|s| s.x + s.w <= w && s.y + s.h <= h);
                 drop(f);
-                dirty = Some(Rect { l: 0, t: 0, r: w - 1, b: h - 1 });
+                dirty.reset(w, h);
                 publish(&image, fb, &mut dirty, &mut last_publish, true);
             }
             publish(&image, fb, &mut dirty, &mut last_publish, false);
@@ -935,36 +949,90 @@ struct Rect {
 }
 
 impl Rect {
+    fn area(self) -> u64 {
+        u64::from(self.r - self.l + 1) * u64::from(self.b - self.t + 1)
+    }
+
+    fn touches(self, other: Self) -> bool {
+        self.l <= other.r + 1 && other.l <= self.r + 1
+            && self.t <= other.b + 1 && other.t <= self.b + 1
+    }
+
     fn union(self, o: Rect) -> Rect {
         Rect { l: self.l.min(o.l), t: self.t.min(o.t), r: self.r.max(o.r), b: self.b.max(o.b) }
     }
 }
 
-/// Copy the changed part of the decoded desktop into the shared framebuffer and wake the UI.
-fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Option<Rect>, last: &mut Instant, force: bool) {
-    let Some(d) = *dirty else { return };
-    if !force && last.elapsed() < PUBLISH_EVERY {
+const MAX_DAMAGE_REGIONS: usize = 16;
+
+#[derive(Default)]
+struct Damage(smallvec::SmallVec<[Rect; MAX_DAMAGE_REGIONS]>);
+
+impl Damage {
+    fn add(&mut self, mut rect: Rect) {
+        if rect.l > rect.r || rect.t > rect.b { return; }
+        let mut index = 0;
+        while index < self.0.len() {
+            let other = self.0[index];
+            let union = rect.union(other);
+            if union.area() <= rect.area() + other.area() && rect.touches(other) {
+                self.0.swap_remove(index);
+                rect = union;
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        if self.0.len() == MAX_DAMAGE_REGIONS {
+            rect = self.0.drain(..).fold(rect, Rect::union);
+        }
+        self.0.push(rect);
+    }
+
+    fn reset(&mut self, width: u32, height: u32) {
+        self.0.clear();
+        self.0.push(Rect { l: 0, t: 0, r: width - 1, b: height - 1 });
+    }
+}
+
+/// Preserve composed RGB and guarantee opaque pixels for the desktop and mobile renderers.
+pub(crate) fn copy_opaque_row(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (output, input) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        output.copy_from_slice(&[input[0], input[1], input[2], 255]);
+    }
+}
+
+/// Copy the changed parts of the decoded desktop into the shared framebuffer and wake the UI.
+fn publish(image: &DecodedImage, fb: &Arc<Mutex<Framebuffer>>, dirty: &mut Damage, last: &mut Instant, force: bool) {
+    if dirty.0.is_empty() || (!force && last.elapsed() < PUBLISH_EVERY) {
         return;
     }
-    *dirty = None;
-    *last = Instant::now();
     let (w, h) = (u32::from(image.width()), u32::from(image.height()));
+    let requested = crate::session_timing::enabled().then(Instant::now);
     let mut f = fb.lock().unwrap();
+    let acquired = requested.map(|_| Instant::now());
     if f.width != w || f.height != h || f.bgra.len() != (w * h * 4) as usize {
         return; // a resize is in flight; the next update repaints everything
     }
-    let (l, r, t, b) = (d.l.min(w - 1), d.r.min(w - 1), d.t.min(h - 1), d.b.min(h - 1));
+    *last = Instant::now();
     let data = image.data();
-    for y in t..=b {
-        let a = ((y * w + l) * 4) as usize;
-        let z = ((y * w + r + 1) * 4) as usize;
-        f.bgra[a..z].copy_from_slice(&data[a..z]);
-        for px in f.bgra[a..z].chunks_exact_mut(4) {
-            px[3] = 255;
+    let mut bytes = 0;
+    let regions = dirty.0.drain(..).map(|d| {
+        let (l, r, t, b) = (d.l.min(w - 1), d.r.min(w - 1), d.t.min(h - 1), d.b.min(h - 1));
+        for y in t..=b {
+            let a = ((y * w + l) * 4) as usize;
+            let z = ((y * w + r + 1) * 4) as usize;
+            copy_opaque_row(&mut f.bgra[a..z], &data[a..z]);
         }
+        bytes += ((r - l + 1) * (b - t + 1) * 4) as usize;
+        Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 }
+    }).collect::<smallvec::SmallVec<[Screen; MAX_DAMAGE_REGIONS]>>();
+    f.mark_regions(regions);
+    if let (Some(requested), Some(acquired), Some(timing)) = (requested, acquired, f.timing.as_mut()) {
+        timing.copied(bytes, acquired.duration_since(requested), acquired.elapsed());
+        f.published = Some(Instant::now());
     }
-    f.mark(Screen { x: l, y: t, w: r - l + 1, h: b - t + 1 });
-    f.version += 1;
     f.wake();
 }
 
@@ -1646,7 +1714,7 @@ fn redirection(cfg: &Config) -> Result<Option<RdpdrChannel>> {
     }
     if cfg.printer {
         // Jobs go to the default CUPS printer; with none set up they are saved as files instead.
-        let has_cups_default = std::process::Command::new("lpstat").arg("-d").output().map_or(false, |o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("destination:"));
+        let has_cups_default = !cfg!(all(feature = "store", target_os = "macos")) && std::process::Command::new("lpstat").arg("-d").output().map_or(false, |o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("destination:"));
         let target = if has_cups_default { PrintTarget::DefaultPrinter } else { PrintTarget::Folder(cfg.download_dir.clone()) };
         log::info!("RDP printer: jobs go to {target:?}");
         factory = factory.with_printer("SeeMyMac Printer".to_string(), target);
@@ -1670,6 +1738,154 @@ fn redirection(cfg: &Config) -> Result<Option<RdpdrChannel>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn graphics_pipeline_negotiates_composites_acknowledges_and_resets_without_avc() {
+        use super::{DecodedImage, Gfx, GraphicsPipelineClient};
+        use ironrdp_core::{decode, encode_vec};
+        use ironrdp_dvc::DvcProcessor;
+        use ironrdp_egfx::pdu::*;
+        use ironrdp_graphics::zgfx::wrap_uncompressed;
+        use ironrdp_pdu::geometry::ExclusiveRectangle;
+        use ironrdp_session::composite_graphics_pipeline;
+
+        let mut client = GraphicsPipelineClient::new(Box::new(Gfx), None);
+        let channel = 1;
+        let messages = client.start(channel).unwrap();
+        let [offer] = messages.as_slice() else { panic!("expected one graphics capability offer") };
+        let bytes = encode_vec(offer.as_ref()).unwrap();
+        let GfxPdu::CapabilitiesAdvertise(offer) = decode(&bytes).unwrap() else {
+            panic!("expected graphics capabilities");
+        };
+        let [capability] = offer.0.as_slice() else { panic!("expected one graphics capability set") };
+        let capability = capability.parsed().unwrap().unwrap();
+        assert!(matches!(capability, CapabilitySet::V8 { .. }));
+
+        let send = |client: &mut GraphicsPipelineClient, pdu| {
+            let payload = wrap_uncompressed(&encode_vec(&pdu).unwrap());
+            client.process(channel, &payload).unwrap()
+        };
+        send(&mut client, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&capability)));
+        assert!(!client.codec_capabilities().avc420);
+        assert!(!client.codec_capabilities().avc444);
+        let mut image = DecodedImage::new(super::PixelFormat::BgrA32, 2, 2);
+        send(&mut client, GfxPdu::ResetGraphics(ResetGraphicsPdu { width: 2, height: 2, monitors: vec![] }));
+        assert!(composite_graphics_pipeline(&mut client, &mut image).unwrap().reset);
+        send(&mut client, GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id: 0, width: 2, height: 2, pixel_format: PixelFormat::XRgb,
+        }));
+        send(&mut client, GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+            surface_id: 0, output_origin_x: 0, output_origin_y: 0,
+        }));
+        send(&mut client, GfxPdu::StartFrame(StartFramePdu {
+            timestamp: Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 }, frame_id: 12,
+        }));
+        send(&mut client, GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id: 0,
+            codec_id: Codec1Type::Uncompressed,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: ExclusiveRectangle { left: 0, top: 0, right: 2, bottom: 2 },
+            bitmap_data: [9, 17, 42, 255].repeat(4),
+        }));
+        assert!(composite_graphics_pipeline(&mut client, &mut image).unwrap().region.is_none());
+        let replies = send(&mut client, GfxPdu::EndFrame(EndFramePdu { frame_id: 12 }));
+        let [ack] = replies.as_slice() else { panic!("expected one frame acknowledgement") };
+        let bytes = encode_vec(ack.as_ref()).unwrap();
+        let GfxPdu::FrameAcknowledge(ack) = decode(&bytes).unwrap() else {
+            panic!("expected frame acknowledgement");
+        };
+        assert_eq!(ack.frame_id, 12);
+        assert_eq!(ack.total_frames_decoded, 1);
+        assert!(composite_graphics_pipeline(&mut client, &mut image).unwrap().region.is_some());
+        assert_eq!(image.data(), [9, 17, 42, 255].repeat(4));
+
+        send(&mut client, GfxPdu::ResetGraphics(ResetGraphicsPdu { width: 4, height: 3, monitors: vec![] }));
+        let update = composite_graphics_pipeline(&mut client, &mut image).unwrap();
+        assert!(update.reset);
+        assert!(update.region.is_none());
+        assert_eq!((image.width(), image.height()), (4, 3));
+    }
+
+    #[test]
+    fn published_rectangles_cover_consecutive_framebuffer_versions() {
+        use super::{publish, Damage, DecodedImage, Framebuffer, PixelFormat, Rect, Screen};
+        use std::{sync::{Arc, Mutex}, time::Instant};
+
+        let mut frame = Framebuffer::default();
+        frame.resize(8, 4);
+        frame.dirty = Some(Vec::new());
+        let base = frame.version;
+        let fb = Arc::new(Mutex::new(frame));
+        let image = DecodedImage::new(PixelFormat::BgrA32, 8, 4);
+        let mut last = Instant::now();
+        for changed in [
+            Rect { l: 0, t: 0, r: 0, b: 0 },
+            Rect { l: 6, t: 3, r: 7, b: 3 },
+        ] {
+            let mut dirty = Damage::default();
+            dirty.add(changed);
+            publish(&image, &fb, &mut dirty, &mut last, true);
+            assert!(dirty.0.is_empty());
+        }
+        let frame = fb.lock().unwrap();
+        assert_eq!(frame.version, base + 2);
+        assert_eq!(frame.dirty_since(base), Some([
+            Screen { x: 0, y: 0, w: 1, h: 1 },
+            Screen { x: 6, y: 3, w: 2, h: 1 },
+        ].as_slice()));
+    }
+
+    #[test]
+    fn distant_damage_flushes_once_and_resize_replaces_pending_regions() {
+        use super::*;
+
+        let mut frame = Framebuffer::default();
+        frame.resize(64, 64);
+        frame.bgra.fill(77);
+        frame.dirty = Some(Vec::new());
+        let base = frame.version;
+        let fb = Arc::new(Mutex::new(frame));
+        let image = DecodedImage::new(PixelFormat::BgrA32, 64, 64);
+        let mut last = Instant::now();
+        let mut dirty = Damage::default();
+        dirty.add(Rect { l: 0, t: 0, r: 1, b: 1 });
+        dirty.add(Rect { l: 1, t: 0, r: 2, b: 1 });
+        dirty.add(Rect { l: 63, t: 63, r: 63, b: 63 });
+        assert_eq!(dirty.0.iter().map(|rect| rect.area()).sum::<u64>(), 7);
+        publish(&image, &fb, &mut dirty, &mut last, true);
+        {
+            let frame = fb.lock().unwrap();
+            assert_eq!(frame.version, base + 1);
+            assert_eq!(frame.dirty_since(base).unwrap().len(), 2);
+            assert_eq!(&frame.bgra[..12], &[0, 0, 0, 255].repeat(3));
+            assert_eq!(&frame.bgra[12..16], &[77; 4]);
+            assert_eq!(&frame.bgra[frame.bgra.len() - 4..], &[0, 0, 0, 255]);
+        }
+
+        dirty.add(Rect { l: 63, t: 63, r: 63, b: 63 });
+        fb.lock().unwrap().resize(2, 2);
+        publish(&image, &fb, &mut dirty, &mut last, true);
+        assert_eq!(dirty.0.len(), 1);
+        dirty.reset(2, 2);
+        let image = DecodedImage::new(PixelFormat::BgrA32, 2, 2);
+        publish(&image, &fb, &mut dirty, &mut last, true);
+        assert!(dirty.0.is_empty());
+        assert_eq!(fb.lock().unwrap().bgra, [0, 0, 0, 255].repeat(4));
+    }
+
+    #[test]
+    fn opaque_copy_preserves_rgb_with_arbitrary_source_alpha() {
+        let mut source = Vec::new();
+        for alpha in 0..=255u8 {
+            source.extend([17, alpha.wrapping_mul(37), 213, alpha]);
+        }
+        let mut output = vec![0; source.len()];
+        super::copy_opaque_row(&mut output, &source);
+        for (before, after) in source.chunks_exact(4).zip(output.chunks_exact(4)) {
+            assert_eq!(&after[..3], &before[..3]);
+            assert_eq!(after[3], 255);
+        }
+    }
+
     #[test]
     fn audio_takes_a_pcm_format_the_server_offers() {
         use super::{choose_pcm, AudioFormat, WaveFormat};

@@ -88,7 +88,9 @@ pub fn tailscale_command(exe: &str) -> Command {
 
 /// Where the Tailscale CLI may be, best guess first.
 pub fn tailscale_cli() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
+    if cfg!(all(feature = "store", target_os = "macos")) {
+        &[] // the App Sandbox: MagicDNS names still resolve through the system
+    } else if cfg!(target_os = "macos") {
         &["tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
     } else if cfg!(windows) {
         &["tailscale", r"C:\Program Files\Tailscale\tailscale.exe"]

@@ -134,10 +134,440 @@ fn draw(cx: &mut VisualTestContext) {
     let _ = cx.update(|window, cx| window.draw(cx));
 }
 
+#[gpui::test]
+fn launch_timing_schedules_each_frame_milestone_once(cx: &mut TestAppContext) {
+    for store in [Store::default(), store_with(None)] {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut app = App::new(store, None, window, cx);
+            app.launch_start = Some(Instant::now());
+            app
+        });
+        draw(cx);
+        assert!(view.read_with(cx, |app, _| app.launch_start.is_some()));
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 1);
+        draw(cx);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+
+        cx.update(|window, cx| view.update(cx, |app, cx| app.toggle_menu(window, cx)));
+        draw(cx);
+        assert_eq!(view.read_with(cx, |app, _| app.st.view), View::Menu);
+        assert!(view.read_with(cx, |app, _| app.launch_start.is_none()));
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 1);
+        draw(cx);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+}
+
+#[gpui::test]
+fn vnc_frame_after_retry_can_reuse_the_first_version(cx: &mut TestAppContext) {
+    let _ = env_logger::builder().is_test(true).try_init();
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| app.settings.check_updates = false);
+    open_and_login(cx, &view, "c1");
+    let picture_ready = |app: &App| {
+        let session = &app.sessions["c1"];
+        session.status == Status::Connected && !session.tiles.is_empty()
+            && session.handle.as_ref().is_some_and(|h| h.fb.lock().unwrap().bgra.get(2) == Some(&255))
+    };
+    tick_until(cx, &view, "first picture", picture_ready);
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    let previous = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.full());
+
+    let (port, _input) = fake_mac(24, 20, false);
+    view.update(cx, |app, cx| {
+        app.store.get_mut("c1").unwrap().port = port.to_string();
+        app.retry_session("c1", cx);
+    });
+    tick_until(cx, &view, "new picture after retry", |app| {
+        picture_ready(app) && !std::sync::Arc::ptr_eq(&previous, &app.sessions["c1"].tiles[0].image.full())
+    });
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+}
+
+#[gpui::test]
+fn opening_a_session_interrupts_the_idle_poll(cx: &mut TestAppContext) {
+    let _ = env_logger::builder().is_test(true).try_init();
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, false);
+    // A second server drops the socket before publishing a picture.
+    let closing = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closing_port = closing.local_addr().unwrap().port();
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| {
+        app.settings.check_updates = false;
+        app.store.get_mut("c2").unwrap().port = closing_port.to_string();
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+
+    open_and_login(cx, &view, "c1");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !view.read_with(cx, |app, _| !app.sessions["c1"].tiles.is_empty()) {
+        // The picture wake must work even when the clock never reaches the next timer.
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "the first picture never woke the UI");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.update(|window, cx| view.update(cx, |app, cx| app.close_session("c1", window, cx)));
+    cx.executor().advance_clock(Duration::from_millis(500));
+
+    let (closed, did_close) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (socket, _) = closing.accept().unwrap();
+        drop(socket);
+        closed.send(()).unwrap();
+    });
+    open_and_login(cx, &view, "c2");
+    did_close.recv_timeout(Duration::from_secs(5)).unwrap();
+    cx.run_until_parked();
+    // Let the worker report EOF and drive the fast fallback, always below the idle interval.
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(100));
+        cx.executor().advance_clock(Duration::from_millis(33));
+        if view.read_with(cx, |app, _| matches!(app.sessions["c2"].status, Status::Failed(_))) {
+            return;
+        }
+    }
+    panic!("the failed connection never switched to the fast poll");
+}
+
+#[gpui::test]
+fn desktop_damage_matches_full_crops_after_skipped_updates(cx: &mut TestAppContext) {
+    use crate::rfb::{Framebuffer, Screen};
+
+    fn edit(frame: &mut Framebuffer, x: u32, y: u32, blue: u8) {
+        frame.bgra[((y * frame.width + x) * 4) as usize] = blue;
+        frame.mark(Screen { x, y, w: 1, h: 1 });
+    }
+
+    fn assert_full_crop(app: &App, monitor: usize) {
+        let session = &app.sessions["c1"];
+        let frame = session.handle.as_ref().unwrap().fb.lock().unwrap();
+        let tile = session.tiles.iter().find(|tile| tile.monitor == monitor).unwrap();
+        assert_eq!(tile.image.full().as_bytes(0).unwrap(), frame.crop(frame.monitor_rect(monitor)));
+    }
+
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, true);
+    let (other, _other_input) = fake_mac(24, 20, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| {
+        app.settings.check_updates = false;
+        app.store.get_mut("c2").unwrap().port = other.to_string();
+    });
+    open_and_login(cx, &view, "c2");
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "two-monitor VNC picture", |app| {
+        app.sessions["c1"].monitors == 2 && !app.sessions["c1"].tiles.is_empty()
+    });
+
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        app.set_monitor(&Some("c1".into()), Mon::All);
+        app.tick(window, cx);
+        let fb = app.sessions["c1"].handle.as_ref().unwrap().fb.clone();
+        let images = |app: &App| app.sessions["c1"].tiles.iter().map(|tile| tile.image.full()).collect::<Vec<_>>();
+        let original = images(app);
+        edit(&mut fb.lock().unwrap(), 1, 1, 31);
+        app.tick(window, cx);
+        let left_updated = images(app);
+        assert!(!std::sync::Arc::ptr_eq(&original[0], &left_updated[0]));
+        assert!(std::sync::Arc::ptr_eq(&original[1], &left_updated[1]));
+
+        app.open_connection("c2", window, cx);
+        edit(&mut fb.lock().unwrap(), 1, 18, 46);
+        app.tick(window, cx);
+        edit(&mut fb.lock().unwrap(), 22, 17, 129);
+        app.tick(window, cx);
+        assert_eq!(images(app).iter().zip(&left_updated).filter(|(a, b)| std::sync::Arc::ptr_eq(a, b)).count(), 2);
+        app.open_connection("c1", window, cx);
+        app.tick(window, cx);
+        assert_full_crop(app, 0);
+        assert_full_crop(app, 1);
+
+        // A change without history followed by tracked damage must still refresh both monitors.
+        {
+            let mut frame = fb.lock().unwrap();
+            frame.bgra[23 * 4] = 217;
+            frame.version += 1;
+            edit(&mut frame, 0, 0, 58);
+        }
+        app.tick(window, cx);
+        assert_full_crop(app, 1);
+
+        // Preserve damage on a failed handoff and force a full refresh when the buffer returns.
+        let pixels = {
+            let mut frame = fb.lock().unwrap();
+            edit(&mut frame, 0, 0, 69);
+            std::mem::take(&mut frame.bgra)
+        };
+        let before_failure = images(app);
+        app.tick(window, cx);
+        assert_eq!(fb.lock().unwrap().dirty.as_ref().unwrap().len(), 1);
+        fb.lock().unwrap().bgra = pixels;
+        app.tick(window, cx);
+        assert!(!std::sync::Arc::ptr_eq(&before_failure[1], &images(app)[1]));
+        assert_full_crop(app, 0);
+
+        app.set_monitor(&Some("c1".into()), Mon::One);
+        app.tick(window, cx);
+        edit(&mut fb.lock().unwrap(), 22, 1, 73);
+        app.tick(window, cx);
+        app.set_monitor(&Some("c1".into()), Mon::Two);
+        app.tick(window, cx);
+        assert_eq!(app.sessions["c1"].tiles.len(), 1);
+        assert_full_crop(app, 1);
+
+        // Resize with unconsumed damage while the selection stays on monitor two.
+        {
+            let mut frame = fb.lock().unwrap();
+            edit(&mut frame, 0, 0, 70);
+            frame.resize(28, 24);
+            frame.screens = vec![Screen { x: 0, y: 0, w: 14, h: 24 }, Screen { x: 14, y: 0, w: 14, h: 24 }];
+            edit(&mut frame, 15, 23, 81);
+        }
+        app.tick(window, cx);
+        assert_eq!(app.sessions["c1"].tiles[0].size, (14, 24));
+        assert_full_crop(app, 1);
+    }));
+}
+
+#[gpui::test]
+fn desktop_grid_updates_only_one_image_and_releases_it_on_reconnect(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(1024, 512, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    let scale = cx.update(|window, _| window.scale_factor());
+    view.update(cx, |app, _| {
+        app.settings.check_updates = false;
+        app.store.get_mut("c1").unwrap().scaling = if scale == 2.0 {
+            crate::model::Scaling::P50
+        } else {
+            crate::model::Scaling::Actual
+        };
+    });
+    open_and_login(cx, &view, "c1");
+    draw(cx);
+    let source_ready = |app: &App| {
+        let s = &app.sessions["c1"];
+        !s.tiles.is_empty() && s.handle.as_ref().is_some_and(|h| {
+            h.fb.lock().unwrap().bgra.get(2) == Some(&255)
+        })
+    };
+    tick_until(cx, &view, "first full picture", source_ready);
+    // A full first update can replace the connecting picture. Seed the grid on the
+    // first sparse update, then verify subsequent sparse updates retain all other IDs.
+    view.update(cx, |app, _| {
+        let mut f = app.sessions["c1"].handle.as_ref().unwrap().fb.lock().unwrap();
+        f.mark(crate::rfb::Screen { x: 0, y: 0, w: 1, h: 1 });
+    });
+    cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+    assert!(view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.is_grid()));
+    let initial = view.read_with(cx, |app, _| {
+        let mut images = Vec::new();
+        app.sessions["c1"].tiles[0].image.for_each(|image| images.push(image.clone()));
+        images
+    });
+    assert_eq!(initial.len(), 8);
+    let fb = view.read_with(cx, |app, _| app.sessions["c1"].handle.as_ref().unwrap().fb.clone());
+    {
+        let mut frame = fb.lock().unwrap();
+        frame.bgra[4] = 59;
+        frame.mark(crate::rfb::Screen { x: 1, y: 0, w: 1, h: 1 });
+    }
+    cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+    view.read_with(cx, |app, _| {
+        let mut images = Vec::new();
+        let image = &app.sessions["c1"].tiles[0].image;
+        image.for_each(|image| images.push(image.id));
+        assert_eq!(initial.iter().zip(&images).filter(|(old, new)| old.id != **new).count(), 1);
+        assert_eq!(image.full().as_bytes(0).unwrap()[4], 59);
+    });
+    let retired: Vec<_> = initial.iter().map(std::sync::Arc::downgrade).collect();
+    drop(initial);
+
+    let fractional = crate::model::Scaling::P125;
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        app.set_scaling(fractional);
+        app.tick(window, cx);
+    }));
+    view.read_with(cx, |app, _| {
+        let image = &app.sessions["c1"].tiles[0].image;
+        assert!(!image.is_grid());
+        assert_eq!(image.full().as_bytes(0).unwrap()[4], 59);
+    });
+    cx.update(|window, cx| view.update(cx, |app, cx| {
+        app.set_scaling(if scale == 2.0 { crate::model::Scaling::P50 } else { crate::model::Scaling::Actual });
+        app.tick(window, cx);
+    }));
+    assert!(view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.is_grid()));
+    draw(cx);
+    assert!(retired.iter().all(|image| image.upgrade().is_none()));
+
+    // Reconnect through the actual session path and let the atlas reap retired entries.
+    for _ in 0..12 {
+        let (port, _input) = fake_mac(1024, 512, false);
+        let (previous, retired) = view.read_with(cx, |app, _| {
+            let image = &app.sessions["c1"].tiles[0].image;
+            let previous = image.full().id;
+            let mut retired = Vec::new();
+            image.for_each(|part| retired.push((part.id, std::sync::Arc::downgrade(part))));
+            (previous, retired)
+        });
+        view.update(cx, |app, cx| {
+            app.store.get_mut("c1").unwrap().port = port.to_string();
+            app.retry_session("c1", cx);
+        });
+        tick_until(cx, &view, "new picture", |app| {
+            if !source_ready(app) { return false; }
+            let image = app.sessions["c1"].tiles[0].image.full();
+            image.id != previous && image.as_bytes(0).unwrap()[4] == 0
+        });
+        cx.update(|window, cx| view.update(cx, |app, cx| {
+            {
+                let mut f = app.sessions["c1"].handle.as_ref().unwrap().fb.lock().unwrap();
+                f.mark(crate::rfb::Screen { x: 0, y: 0, w: 1, h: 1 });
+            }
+            app.tick(window, cx);
+        }));
+        assert!(view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.is_grid()));
+        draw(cx);
+        assert!(retired.iter().all(|(_, image)| image.upgrade().is_none()));
+        cx.update(|window, _| {
+            assert!(retired.iter().all(|&(id, _)| !window.has_image_frame_atlas_entry(id, 0)));
+        });
+    }
+}
+
+#[gpui::test]
+fn paced_presentations_coalesce_completed_updates_and_flush_the_last_picture(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for hz in [60, 120] {
+        for paced in [false, true] {
+            let (port, input) = fake_mac(24, 20, false);
+            let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+            view.update(cx, |app, _| {
+                app.settings.check_updates = false;
+                app.pace_presentation = paced;
+            });
+            open_and_login(cx, &view, "c1");
+            tick_until(cx, &view, "initial red frame", |app| app.sessions["c1"].tiles.first()
+                .is_some_and(|tile| tile.image.full().as_bytes(0).unwrap()[2] == 255));
+            draw(cx);
+
+            let frame = view.read_with(cx, |app, _| app.sessions["c1"].handle.as_ref().unwrap().fb.clone());
+            let image = |cx: &mut VisualTestContext| view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.full());
+            let poll = |cx: &mut VisualTestContext| cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+            let refresh = |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
+            let mut handoffs = 0;
+            let mut last_image = image(cx).id;
+            // A 240 Hz producer with four or two completed updates per simulated display slot.
+            let per_slot = 240 / hz;
+            for n in 1..=24usize {
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.bgra[n * 4] = n as u8;
+                    f.mark(crate::rfb::Screen { x: (n % 24) as u32, y: (n / 24) as u32, w: 1, h: 1 });
+                }
+                poll(cx);
+                if paced {
+                    assert_eq!(image(cx).id, last_image);
+                }
+                if n % per_slot == 0 {
+                    assert_eq!(refresh(cx), usize::from(paced));
+                }
+                let id = image(cx).id;
+                handoffs += usize::from(last_image != id);
+                last_image = id;
+            }
+            assert_eq!(handoffs, if paced { 24 / per_slot } else { 24 });
+            assert_eq!(image(cx).as_bytes(0).unwrap(), frame.lock().unwrap().bgra);
+
+            if paced {
+                // A refresh is already queued. Simulate a multipart update and a slow
+                // renderer by withholding its callback while the user presses a button.
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.bgra[0] = 77;
+                    f.mark(crate::rfb::Screen { x: 0, y: 0, w: 1, h: 1 });
+                }
+                poll(cx);
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.update_in_progress = true;
+                    f.bgra[4] = 111;
+                    f.mark(crate::rfb::Screen { x: 1, y: 0, w: 1, h: 1 });
+                }
+                view.update(cx, |app, _| app.pointer(gpui::point(gpui::px(30.), gpui::px(50.)), Some(1), Some(true)));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let received = input.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                    if received.windows(2).any(|bytes| bytes == [5, 1]) { break; }
+                }
+                assert_eq!(refresh(cx), 1);
+                assert_eq!(image(cx).id, last_image, "incomplete update reached the UI");
+                {
+                    let mut f = frame.lock().unwrap();
+                    f.bgra[8] = 223;
+                    f.mark(crate::rfb::Screen { x: 2, y: 0, w: 1, h: 1 });
+                    f.update_in_progress = false;
+                    f.wake();
+                }
+                cx.run_until_parked();
+                assert_eq!(refresh(cx), 1, "the final decoder wake must arm a refresh");
+                assert_eq!(image(cx).as_bytes(0).unwrap(), frame.lock().unwrap().bgra);
+                assert_eq!(refresh(cx), 0, "a stalled network must not leave a callback spinning");
+            }
+            println!("{hz} Hz paced={paced}: 24 completed updates, {handoffs} image handoffs");
+            cx.update(|window, cx| view.update(cx, |app, cx| app.close_session("c1", window, cx)));
+        }
+    }
+}
+
+#[gpui::test]
+fn session_stats_toggle_keeps_static_picture(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (port, _input) = fake_mac(24, 20, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    view.update(cx, |app, _| app.settings.check_updates = false);
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "static red picture", |app| {
+        app.sessions["c1"].tiles.first()
+            .is_some_and(|tile| tile.image.full().as_bytes(0).is_some_and(|bytes| bytes.get(2) == Some(&255)))
+    });
+    view.update(cx, |app, cx| {
+        app.st.pinned = true;
+        cx.notify();
+    });
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    let original = view.read_with(cx, |app, _| app.sessions["c1"].tiles[0].image.full());
+
+    for visible in [true, false] {
+        let button = cx.debug_bounds("btn-session-stats").expect("stats button painted");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        draw(cx);
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.show_session_stats, visible);
+            assert!(std::sync::Arc::ptr_eq(&original, &app.sessions["c1"].tiles[0].image.full()));
+        });
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+}
+
 fn tick_until(cx: &mut VisualTestContext, view: &gpui::Entity<App>, what: &str, ok: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
         cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        if view.read_with(cx, |app, _| app.pace_presentation) {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
         if view.read_with(cx, |a, _| ok(a)) {
             return;
         }
@@ -206,7 +636,7 @@ fn empty_state_renders_and_menu_opens_with_shortcut(cx: &mut TestAppContext) {
 /// With "Check for updates automatically" on, a running SeeMyMac looks again once the interval
 /// has passed; a version found during a remote session waits until the user is back on the start
 /// screen. Turned off, it never looks by itself.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(feature = "store")))]
 #[gpui::test]
 fn updates_are_checked_periodically_without_interrupting_a_session(cx: &mut TestAppContext) {
     // Real threads (the fake Mac, the update check) wake the UI.
@@ -251,9 +681,17 @@ fn updates_are_checked_periodically_without_interrupting_a_session(cx: &mut Test
     // Back on the start screen, it is offered.
     cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
     tick_until(cx, &view, "update offered", |a| a.st.view == View::Update);
+
+    // An overdue update check also starts from the idle timer with no session/frame wake.
+    view.update(cx, |app, _| {
+        app.update = crate::app::UpdateStatus::Idle;
+        app.settings.last_update_check = now - crate::app::UPDATE_INTERVAL;
+    });
+    cx.executor().advance_clock(Duration::from_millis(250));
+    assert!(view.read_with(cx, |app, _| app.settings.last_update_check >= now));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "store")))]
 #[gpui::test]
 fn linux_update_notice_opens_the_github_project(cx: &mut TestAppContext) {
     // The update check wakes the UI from a background thread.
@@ -270,6 +708,20 @@ fn linux_update_notice_opens_the_github_project(cx: &mut TestAppContext) {
     cx.simulate_click(github_button.center(), gpui::Modifiers::default());
     assert_eq!(cx.opened_url().as_deref(), Some(crate::update::GITHUB_PROJECT_URL));
     assert_eq!(view.read_with(cx, |app, _| app.st.view), View::Idle);
+}
+
+#[gpui::test]
+fn startup_update_respects_the_update_preference(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for enabled in [false, true] {
+        let (view, visual) = cx.add_window_view(|window, cx| App::new(Store::default(), None, window, cx));
+        view.update(visual, |app, cx| {
+            app.settings.check_updates = enabled;
+            app.auto_update_check(cx);
+        });
+        let checked_at = view.read_with(visual, |app, _| app.settings.last_update_check);
+        assert_eq!(checked_at > 0, enabled && !crate::update::MANAGED_BY_STORE, "a store build never checks");
+    }
 }
 
 #[gpui::test]
@@ -403,7 +855,9 @@ fn find_computers_fills_in_the_host_name(cx: &mut TestAppContext) {
     let b = cx.debug_bounds("btn-find-hosts").expect("search button beside the host field");
     cx.simulate_click(b.center(), gpui::Modifiers::default());
     draw(cx);
-    assert!(view.read_with(cx, |a, _| a.discover.is_some()));
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |a, _| !a.discover.as_ref().unwrap().searching_shown),
+        "opening discovery wakes its poll without advancing the clock");
     let b = cx.debug_bounds("found-0").expect("first found computer listed");
     cx.simulate_click(b.center(), gpui::Modifiers::default());
     view.read_with(cx, |a, _| {
@@ -870,6 +1324,65 @@ fn apple_hp_session_streams_from_the_synthetic_source(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |a, _| a.st.no_sessions()));
 }
 
+/// New pictures leave the record of held modifiers alone, so letting go of Shift during an
+/// Apple HP session still sends its release.
+#[gpui::test]
+fn new_pictures_do_not_forget_a_held_shift(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _demo = demo_source();
+    let mut store = Store::load(None);
+    let mut c = Connection::blank("hp1".into());
+    c.host = "two-displays.invalid".into(); // whole pictures, as a real Mac sends
+    c.credentials = CredentialMode::Ask;
+    store.upsert(c);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
+    open_and_login(cx, &view, "hp1");
+    tick_until(cx, &view, "HP frame", |a| a.sessions["hp1"].status == Status::Connected && !a.sessions["hp1"].tiles.is_empty());
+    draw(cx);
+    cx.simulate_modifiers_change(gpui::Modifiers { shift: true, ..Default::default() });
+    let version = view.read_with(cx, |a, _| {
+        assert!(a.sessions["hp1"].remote_mods[0], "Shift is held on the Mac");
+        a.sessions["hp1"].seen_version
+    });
+    tick_until(cx, &view, "another HP picture", |a| a.sessions["hp1"].seen_version > version);
+    assert!(view.read_with(cx, |a, _| a.sessions["hp1"].remote_mods[0]), "still held after a new picture");
+    cx.simulate_modifiers_change(gpui::Modifiers::default());
+    assert!(!view.read_with(cx, |a, _| a.sessions["hp1"].remote_mods[0]));
+    cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("hp1", window, cx)));
+}
+
+/// Switching to another program with Shift and a key held: their releases go there, so both
+/// are let go on the remote when the window loses the keyboard.
+#[gpui::test]
+fn held_keys_are_released_when_the_window_loses_focus(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (port, rx) = fake_mac(64, 36, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected", |a| a.sessions["c1"].status == Status::Connected);
+    draw(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let shift = gpui::Modifiers { shift: true, ..Default::default() };
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke { modifiers: shift, key: "a".into(), key_char: Some("A".into()), ..Default::default() }, is_held: false, prefer_character_input: false });
+    cx.deactivate_window();
+    let has = |seen: &[u8], m: [u8; 8]| seen.windows(8).any(|w| w == m);
+    let (shift_up, a_up) = ([4, 0, 0, 0, 0, 0, 0xff, 0xe1], [4, 0, 0, 0, 0, 0, 0, 0x41]);
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut seen = vec![];
+    while Instant::now() < end && !(has(&seen, shift_up) && has(&seen, a_up)) {
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(100)) {
+            seen = v;
+        }
+    }
+    assert!(has(&seen, [4, 1, 0, 0, 0, 0, 0xff, 0xe1]), "Shift went down");
+    assert!(has(&seen, shift_up), "Shift was released");
+    assert!(has(&seen, a_up), "the held key was released");
+    assert!(view.read_with(cx, |a, _| a.held_keys.is_empty()));
+    cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
+}
+
 /// Apple HP streams only the Mac's main physical display, so a Mac with two shows
 /// one monitor (its layout is remembered for VNC). With two virtual displays each
 /// is streamed separately: monitors 1, 2 and "Both" are all live. The synthetic
@@ -888,6 +1401,7 @@ fn apple_hp_two_virtual_displays_are_live_monitors(cx: &mut TestAppContext) {
     c.virtual_displays = 2;
     store.upsert(c);
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store, None, window, cx));
+    view.update(cx, |app, _| app.pace_presentation = true);
     open_and_login(cx, &view, "hp2");
     tick_until(cx, &view, "HP picture", |a| a.sessions["hp2"].status == Status::Connected && !a.sessions["hp2"].tiles.is_empty());
     view.update(cx, |a, _| a.st.pinned = true);
@@ -895,7 +1409,7 @@ fn apple_hp_two_virtual_displays_are_live_monitors(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-alt-v");
     // After unlocking, switching creates two live monitors.
     tick_until(cx, &view, "two monitors", |a| a.sessions["hp2"].monitors == 2);
-    let green = |a: &App| a.sessions["hp2"].tiles.first().and_then(|t| t.image.as_bytes(0).map(|b| b[1] == 255)).unwrap_or(false);
+    let green = |a: &App| a.sessions["hp2"].tiles.first().and_then(|t| t.image.full().as_bytes(0).map(|b| b[1] == 255)).unwrap_or(false);
     cx.simulate_keystrokes("ctrl-alt-pagedown");
     tick_until(cx, &view, "monitor 2 (the second stream)", |a| a.sessions["hp2"].tiles.len() == 1 && a.sessions["hp2"].tiles[0].monitor == 1 && green(a));
     draw(cx);
@@ -1310,6 +1824,66 @@ fn held_modifiers_from_key_events_reach_the_server(cx: &mut TestAppContext) {
     panic!("expected Shift and Control to surround the Left Arrow key events");
 }
 
+/// Letting go of Shift before the key it shifted: the key's release (or its next repeat) then
+/// has another name or character, but what was pressed is still released. GNOME's Remote
+/// Desktop holds Shift down for as long as a shifted character is.
+#[gpui::test]
+fn shifted_characters_are_released_when_shift_goes_up_first(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke, Modifiers};
+    let (port, rx) = fake_mac(32, 18, false);
+    let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
+    open_and_login(cx, &view, "c1");
+    tick_until(cx, &view, "connected", |a| a.sessions["c1"].status == Status::Connected);
+    draw(cx);
+    let shift = Modifiers { shift: true, ..Default::default() };
+    let none = Modifiers::default();
+    let stroke = |key: &str, c: &str, modifiers| Keystroke { modifiers, key: key.into(), key_char: Some(c.into()) };
+    let down = |keystroke, is_held| KeyDownEvent { keystroke, is_held, prefer_character_input: false };
+
+    // Shift+1, as macOS reports it: the key is "!" without Shift, and its release is "1".
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(down(stroke("!", "!", none), false));
+    cx.simulate_modifiers_change(none);
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("1", "1", none) });
+    assert!(view.read_with(cx, |a, _| a.held_keys.is_empty()));
+    // The same with the 2 key, held long enough to repeat as "2".
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(down(stroke("@", "@", none), false));
+    cx.simulate_modifiers_change(none);
+    cx.simulate_event(down(stroke("2", "2", none), true));
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("2", "2", none) });
+    // A letter keeps its name but repeats as another character.
+    cx.simulate_modifiers_change(shift);
+    cx.simulate_event(down(stroke("a", "A", shift), false));
+    cx.simulate_modifiers_change(none);
+    cx.simulate_event(down(stroke("a", "a", none), true));
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("a", "a", none) });
+    // A letter held meanwhile is left alone by another key's renamed release.
+    cx.simulate_event(down(stroke("w", "w", none), false));
+    cx.simulate_event(down(stroke("#", "#", none), false));
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("3", "3", none) });
+    assert_eq!(view.read_with(cx, |a, _| a.held_keys.keys().cloned().collect::<Vec<_>>()), ["w"]);
+    cx.simulate_event(KeyUpEvent { keystroke: stroke("w", "w", none) });
+
+    // Every key that went down came up, the last one included.
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut held = std::collections::BTreeSet::new();
+    let mut done = false;
+    while !done && Instant::now() < end {
+        let Ok(bytes) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
+        held.clear();
+        let mut pressed = std::collections::BTreeSet::new();
+        for w in bytes.windows(8).filter(|w| w[0] == 4 && w[1] < 2 && w[2..6] == [0; 4] && (w[6] == 0xff || (w[6] == 0 && w[7] >= 0x20))) {
+            let key = (w[6], w[7]);
+            if w[1] == 1 { held.insert(key); pressed.insert(key); } else { held.remove(&key); }
+        }
+        done = held.is_empty() && [b'!', b'@', b'2', b'A', b'a', b'#', b'w'].iter().all(|&c| pressed.contains(&(0, c)));
+    }
+    assert!(done, "still down on the server: {held:x?}");
+    cx.update(|window, cx| view.update(cx, |a, cx| a.close_session("c1", window, cx)));
+}
+
 #[gpui::test]
 fn cmd_space_combo_reaches_the_mac_as_command_space(cx: &mut TestAppContext) {
     // Real threads (the fake Mac, the update check) wake the UI.
@@ -1462,7 +2036,7 @@ fn live_apple_hp_typing_reaches_the_mac(cx: &mut TestAppContext) {
                 // What is drawn: every tile (the UI takes HP frames out of the framebuffer).
                 for (i, t) in a.sessions[id].tiles.iter().enumerate() {
                     let mut ppm = format!("P6\n{} {}\n255\n", t.size.0, t.size.1).into_bytes();
-                    for px in t.image.as_bytes(0).unwrap_or_default().chunks_exact(4) {
+                    for px in t.image.full().as_bytes(0).unwrap_or_default().chunks_exact(4) {
                         ppm.extend_from_slice(&[px[2], px[1], px[0]]);
                     }
                     std::fs::write(format!("{shots}/live_{arg}_{i}.ppm"), ppm).unwrap();
@@ -1525,7 +2099,8 @@ fn live_apple_hp_typing_reaches_the_mac(cx: &mut TestAppContext) {
                 let (clock, blue, total) = view.read_with(cx, |a, _| {
                     // The drawn picture (the UI takes HP frames out of the framebuffer).
                     let t = &a.sessions[id].tiles[0];
-                    let bgra = t.image.as_bytes(0).unwrap_or_default();
+                    let image = t.image.full();
+                    let bgra = image.as_bytes(0).unwrap_or_default();
                     let (w, h) = (t.size.0 as usize, t.size.1 as usize);
                     let (mut clock, mut blue, mut total) = (0, 0, 0);
                     for y in h * 6 / 100..h * 22 / 100 {
@@ -1599,7 +2174,7 @@ fn local_clipboard_text_is_sent_to_the_session_once(cx: &mut TestAppContext) {
     let mut all = vec![];
     while texts(&all).is_empty() {
         assert!(Instant::now() < end, "clipboard text never reached the server");
-        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        cx.executor().advance_clock(Duration::from_millis(33));
         while let Ok(v) = rx.try_recv() {
             all = v;
         }
@@ -1609,7 +2184,7 @@ fn local_clipboard_text_is_sent_to_the_session_once(cx: &mut TestAppContext) {
     // Unchanged clipboard: nothing more is sent over the next few polls.
     let end = Instant::now() + Duration::from_millis(1800);
     while Instant::now() < end {
-        cx.update(|window, cx| view.update(cx, |app, cx| app.tick(window, cx)));
+        cx.executor().advance_clock(Duration::from_millis(33));
         while let Ok(v) = rx.try_recv() {
             all = v;
         }

@@ -16,6 +16,7 @@ pub mod rdp_rail;
 #[cfg(target_os = "linux")]
 pub mod rdp_scard;
 pub mod rfb;
+pub mod session_timing;
 pub mod state;
 pub mod tailnet;
 pub mod vault;
@@ -23,6 +24,8 @@ pub mod vault;
 // The GPUI desktop app.
 #[cfg(feature = "desktop")]
 pub mod app;
+#[cfg(feature = "desktop")]
+mod desktop_tiles;
 #[cfg(feature = "desktop")]
 pub mod inhibit;
 #[cfg(feature = "desktop")]
@@ -44,3 +47,5 @@ pub mod view;
 
 #[cfg(all(test, feature = "desktop"))]
 mod ui_tests;
+#[cfg(test)]
+mod arch_bench;

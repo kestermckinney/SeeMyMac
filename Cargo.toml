@@ -1,6 +1,6 @@
 [package]
 name = "see_my_mac"
-version = "0.6.1"
+version = "1.0.0"
 edition = "2021"
 # gpui 0.3 needs Rust 1.100 or newer; older toolchains stop here with a clear message.
 rust-version = "1.100"
@@ -17,6 +17,9 @@ exclude = ["tools"]
 # only the protocol code through the seemymac_ffi crate.
 default = ["desktop"]
 desktop = ["dep:gpui", "dep:gpui_platform"]
+# The Mac App Store and Microsoft Store builds (.github/workflows/store-release.yml): no in-app
+# updater, since the store updates the app. On macOS it also keeps to what the App Sandbox allows.
+store = ["desktop"]
 
 [dependencies]
 gpui = { version = "0.3.0", optional = true }
@@ -29,7 +32,7 @@ anyhow = "1.0"
 log = "0.4"
 env_logger = "0.10"
 serde_json = "1.0"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 smallvec = "1"
 aes = "0.8"
 des = "0.8"
@@ -95,7 +98,11 @@ wayland-protocols = { version = "0.31", features = ["client", "unstable"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
-windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
+    # Hardware video probe for High Performance sessions (src/hp/winvideo.rs).
+    "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+    # A cheap check for the Inter font before GPUI's lookup (src/main.rs).
+    "Win32_Graphics_DirectWrite"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }

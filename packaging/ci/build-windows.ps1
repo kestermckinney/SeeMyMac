@@ -2,6 +2,10 @@
 # The image has Visual Studio and Chocolatey but not everything tools\build-installers.ps1 needs,
 # so this installs the rest first, then runs that same script. Output:
 #   target\installers\SeeMyMac-<version>-setup.exe
+# With -Store it builds the Microsoft Store package instead:
+#   target\installers\SeeMyMac-<version>.msixbundle
+
+param([switch]$Store)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -17,9 +21,11 @@ $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^versio
 if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version." }
 
 # Inno Setup, NASM (aws-lc-sys on x86) and LLVM/Clang.
-Invoke-Checked 'Chocolatey' { choco install -y --no-progress innosetup nasm llvm }
+$tools = @('nasm', 'llvm')
+if (-not $Store) { $tools += 'innosetup' }
+Invoke-Checked 'Chocolatey' { choco install -y --no-progress @tools }
 
-# The C++ tools for the ARM64 and x86 targets.
+# The C++ tools for the ARM64, x64 and x86 targets.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { throw 'Visual Studio with the C++ tools was not found on this runner.' }
@@ -43,7 +49,8 @@ $env:Path = "$(Join-Path $env:USERPROFILE '.cargo\bin');$env:Path"
 Invoke-Checked 'rustup update' { & rustup update stable --no-self-update }
 Invoke-Checked 'rustup default' { & rustup default stable }
 
-& (Join-Path $root 'tools\build-installers.ps1')
-$exe = Join-Path $root "target\installers\SeeMyMac-$version-setup.exe"
+& (Join-Path $root 'tools\build-installers.ps1') -Store:$Store
+$file = if ($Store) { "SeeMyMac-$version.msixbundle" } else { "SeeMyMac-$version-setup.exe" }
+$exe = Join-Path $root "target\installers\$file"
 if (-not (Test-Path $exe)) { throw "Missing $exe." }
 Get-Item $exe | Format-List Name, Length

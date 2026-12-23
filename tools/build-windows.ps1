@@ -1,7 +1,7 @@
 param(
     [switch]$Release,
     [switch]$Test,
-    [ValidateSet('x86', 'arm64')]
+    [ValidateSet('x86', 'x64', 'arm64')]
     [string]$Architecture,
     [switch]$Run
 )
@@ -33,7 +33,7 @@ try {
     }
     $profileArgs = @()
     if ($Architecture) {
-        $targets = @{ x86 = 'i686-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }
+        $targets = @{ x86 = 'i686-pc-windows-msvc'; x64 = 'x86_64-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }
         $profileArgs += @('--target', $targets[$Architecture])
     }
     if ($Release) { $profileArgs += '--release' }
