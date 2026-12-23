@@ -165,7 +165,7 @@ impl App {
     fn island_opacity_slider(&self, cx: &mut Context<Self>) -> AnyElement {
         let value = self.settings.island_opacity;
         let fraction = f32::from(value) / 100.0;
-        let inset = px(6.0);
+        let inset = px(6.5);
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measure = bounds.clone();
         let drag_bounds = bounds.clone();
@@ -226,7 +226,7 @@ impl App {
                             .rounded_full()
                             .bg(rgb(BORDER))
                             .child(div().w(relative(fraction)).h_full().rounded_full().bg(rgb(ACCENT)))
-                            .child(div().absolute().left(relative(fraction)).ml(-inset).top(px(-4.0)).size(px(12.0)).rounded_full().bg(rgb(ACCENT_DARK))),
+                            .child(div().absolute().left(relative(fraction)).ml(-inset).top(px(-4.5)).size(px(13.0)).rounded_full().bg(rgb(ACCENT_DARK))),
                     ),
             )
             .child(div().w(px(40.0)).flex_none().text_right().child(format!("{value}%")))
@@ -259,11 +259,11 @@ impl App {
     }
 
     fn settings_check(&self, id: &'static str, text: &'static str, on: bool, apply: impl Fn(&mut Settings, bool) + 'static, cx: &mut Context<Self>) -> AnyElement {
-        let dd = self.dropdown(id, vec!["Yes".into(), "No".into()], if on { 0 } else { 1 }, Rc::new(move |this, i| {
-            apply(&mut this.settings, i == 0);
+        let sw = self.switch(id, text, on, Rc::new(move |this, v| {
+            apply(&mut this.settings, v);
             this.save_settings();
         }), cx);
-        div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(text))).child(div().flex_1().min_w_0().child(dd)).into_any_element()
+        div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(text))).child(div().flex_1().min_w_0().child(sw)).into_any_element()
     }
 
     pub(crate) fn settings_panel(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -324,8 +324,8 @@ impl App {
                             }))
                     })
                     .child(div().pt(px(10.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Connections"))
-                    .child(form_row("Save a screenshot after connecting", self.dropdown("s-shots", vec!["Yes".into(), "No".into()], if st.save_screenshots { 0 } else { 1 }, Rc::new(|this, i| this.set_save_screenshots(i == 0)), cx)))
-                    .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Shows each computer's last screen in its box. The pictures stay on this computer; choosing No deletes them."))
+                    .child(form_row("Save a screenshot after connecting", self.switch("s-shots", "Save a screenshot after connecting", st.save_screenshots, Rc::new(|this, v| this.set_save_screenshots(v)), cx).into_any_element()))
+                    .child(div().pl(px(202.0)).pb(px(4.0)).text_size(px(12.0)).text_color(rgb(MUTED)).child("Shows each computer's last screen in its box. The pictures stay on this computer; turning this off deletes them."))
                     .child(form_row("Reconnect attempts", self.settings_cycle("s-reconnect", &RECONNECT_CHOICES, st.max_reconnects, |n| if n == 0 { "Never reconnect".into() } else { format!("Up to {n}") }, |s, v| s.max_reconnects = v, cx)))
                     .child(form_row(
                         "Saved passwords",

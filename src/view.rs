@@ -313,14 +313,60 @@ impl App {
         }), cx)
     }
 
-    /// An on/off setting, shown as a Yes/No drop-down.
+    /// A small on/off switch, sized and coloured like the island-opacity slider:
+    /// a pill track (`BORDER` when off, `ACCENT` when on) with the slider's
+    /// `ACCENT_DARK` thumb at the left when off and the right when on. GPUI has
+    /// no switch widget built in, so this is assembled from divs like the other
+    /// controls here. Clicking it (or pressing Space/Enter while it has focus)
+    /// reports the new value.
+    pub(crate) fn switch(&self, id: &'static str, label: &'static str, on: bool, on_toggle: Rc<dyn Fn(&mut App, bool)>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let click = on_toggle.clone();
+        let keys = on_toggle.clone();
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .role(Role::Switch)
+            .aria_label(label)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .tab_index(0)
+            .relative()
+            .w(px(31.0))
+            .h(px(17.0))
+            .flex_none()
+            .rounded_full()
+            .bg(rgb(if on { ACCENT } else { BORDER }))
+            .cursor_pointer()
+            .focus_visible(|s| s.border_1().border_color(rgb(ACCENT_DARK)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                click(this, !on);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "space" | "enter") {
+                    cx.stop_propagation();
+                    keys(this, !on);
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(if on { 16.0 } else { 2.0 }))
+                    .size(px(13.0))
+                    .rounded_full()
+                    .bg(rgb(ACCENT_DARK)),
+            )
+    }
+
+    /// An on/off setting, shown as a switch.
     pub(crate) fn check(&self, id: &'static str, text: &'static str, on: bool, apply: impl Fn(&mut Connection, bool) + 'static, cx: &mut Context<Self>) -> AnyElement {
-        let dd = self.dropdown(id, vec!["Yes".into(), "No".into()], if on { 0 } else { 1 }, Rc::new(move |this, i| {
+        let sw = self.switch(id, text, on, Rc::new(move |this, v| {
             if let Some(f) = &mut this.form {
-                apply(&mut f.draft, i == 0);
+                apply(&mut f.draft, v);
             }
         }), cx);
-        div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(text))).child(div().flex_1().min_w_0().child(dd)).into_any_element()
+        div().flex().items_center().gap(px(12.0)).min_h(px(40.0)).child(div().w(px(190.0)).flex_none().child(label_text(text))).child(div().flex_1().min_w_0().child(sw)).into_any_element()
     }
 
     // ----- chrome -----------------------------------------------------------
