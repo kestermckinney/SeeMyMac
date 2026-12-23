@@ -83,6 +83,17 @@ pub struct Tile {
 
 const REMOTE_MODIFIER_KEYS: [u32; 4] = [rfb::KEYSYM_SHIFT, rfb::KEYSYM_CONTROL, rfb::KEYSYM_ALT, rfb::KEYSYM_SUPER];
 
+/// Whether a tile shows anything but black. RDP servers commit black frames while the
+/// logon screen and the output layout are still coming up, so the screenshot due a
+/// couple of seconds after connecting must wait for a real picture instead of
+/// saving one of those first black frames.
+fn tile_shows_picture(tile: &Tile) -> bool {
+    let image = tile.image.full();
+    let Some(bytes) = image.as_bytes(0) else { return false };
+    // Sampled: a painted screen has non-black pixels all over, a black frame none.
+    bytes.chunks_exact(4).step_by(1024).any(|p| p[..3] != [0, 0, 0])
+}
+
 pub struct Session {
     pub conn_id: String,
     pub status: Status,
@@ -106,6 +117,7 @@ pub struct Session {
     ever_connected: bool,
     /// When to take this connection's screenshot (once each time it connects).
     shot_at: Option<Instant>,
+    shot_frame_ready: bool,
     /// Apple HP: the connection wants a virtual display, but the session starts on
     /// the Mac's own screen (so a locked Mac's login window is visible) and moves to
     /// the virtual display of this size when the user asks.
@@ -544,6 +556,7 @@ impl App {
                 last_build: Instant::now(),
                 ever_connected: false,
                 shot_at: None,
+                shot_frame_ready: false,
                 virtual_pending: None,
                 virtual_size: (1920, 1080),
                 virtual_offered: false,
@@ -628,6 +641,8 @@ impl App {
         };
         s.handle = None;
         s.retry_at = None;
+        s.shot_at = None;
+        s.shot_frame_ready = false;
         s.seen_version = 0;
         s.seen_stream2 = 0;
         s.seen_mon = None;
@@ -694,6 +709,11 @@ impl App {
     }
 
     pub fn close_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.get(id).filter(|s| s.shot_at.is_some() && s.shot_frame_ready) {
+            if let Some(tile) = s.tiles.first() {
+                self.shots.capture(id, tile.image.clone());
+            }
+        }
         self.release_session(id, window, cx);
         self.st.close_session(id);
         if self.st.no_sessions() && self.st.full == false && window.is_fullscreen() {
@@ -1031,7 +1051,7 @@ impl App {
             } else if due && picture_changed {
                 let t0 = Instant::now();
                 let trace = crate::session_timing::enabled();
-                let (staged, size, origins, copied_version, arrived, bytes, tiled) = {
+                let (staged, size, origins, copied_version, arrived, bytes, tiled, has_remote_pixels) = {
                     let mut f = h.fb.lock().unwrap();
                     // A new VNC update may have started after the metadata read.
                     if paced && f.update_in_progress {
@@ -1063,7 +1083,7 @@ impl App {
                     if let (Some(acquired), Some(timing)) = (acquired, f.timing.as_mut()) {
                         timing.copied(bytes, acquired.duration_since(t0), acquired.elapsed());
                     }
-                    (staged, size, origins, f.version, f.published, bytes, tiled)
+                    (staged, size, origins, f.version, f.published, bytes, tiled, f.has_remote_pixels)
                 };
                 let Some(tiles) = staged.into_iter().map(MonitorPixels::into_tile).collect::<Option<Vec<_>>>() else {
                     // The consumed snapshot could not be displayed. Rebuild from current pixels.
@@ -1094,6 +1114,7 @@ impl App {
                         log::debug!("UI: picture ready to draw {} ms after it arrived (copy took {} ms)", a.elapsed().as_millis(), t0.elapsed().as_millis());
                     }
                 }
+                s.shot_frame_ready = has_remote_pixels;
                 s.seen_version = copied_version;
                 s.seen_mon = Some(eff_mon);
                 s.tile_eligible = tiled;
@@ -1115,10 +1136,14 @@ impl App {
             for image in retired {
                 cx.drop_image(image, Some(window));
             }
-            if s.shot_at.map_or(false, |t| Instant::now() >= t) {
+            if s.shot_frame_ready && s.shot_at.is_some_and(|t| Instant::now() >= t) {
                 if let Some(t) = s.tiles.first() {
-                    s.shot_at = None;
-                    self.shots.capture(&id, t.image.clone());
+                    // A black first frame (RDP logon) is not the picture to keep:
+                    // leave the screenshot due so the next painted frame is taken.
+                    if tile_shows_picture(t) {
+                        s.shot_at = None;
+                        self.shots.capture(&id, t.image.clone());
+                    }
                 }
             }
         }
@@ -2771,6 +2796,7 @@ fn hp_refresh(s: &mut Session, h: &rfb::Handle, due: bool, mon: Mon, last_input:
             let tile = Tile { image: MonitorImage::Full(image), size, monitor: stream, resolution };
             if stream == 0 {
                 s.size = tile.size;
+                s.shot_frame_ready = true;
             }
             if let Some(old) = s.streams[stream].replace(tile) {
                 old.image.for_each(|image| retired.push(image.clone()));

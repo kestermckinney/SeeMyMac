@@ -69,6 +69,8 @@ pub struct Framebuffer {
     pub bgra: Vec<u8>,
     /// Bumped on every change so the UI can skip redundant uploads.
     pub version: u64,
+    /// The current framebuffer contains pixels received from the remote desktop.
+    pub(crate) has_remote_pixels: bool,
     pub screens: Vec<Screen>,
     pub name: String,
     /// Size of the coordinate space input is sent in, when it differs from the
@@ -244,6 +246,7 @@ impl Framebuffer {
         for px in self.bgra.chunks_exact_mut(4) {
             px[3] = 255;
         }
+        self.has_remote_pixels = false;
         self.clear_dirty();
         self.mark(Screen { x: 0, y: 0, w, h });
     }
@@ -341,6 +344,7 @@ impl Framebuffer {
                 px[3] = 255; // servers leave the pad byte undefined
             }
         }
+        self.has_remote_pixels |= w > 0 && h > 0;
         self.mark(Screen { x, y, w, h });
         Ok(())
     }
@@ -351,7 +355,10 @@ impl Framebuffer {
             bail!("CopyRect outside framebuffer");
         }
         let src = self.crop(Screen { x: sx, y: sy, w, h });
-        self.put_raw(x, y, w, h, &src)
+        let has_remote_pixels = self.has_remote_pixels;
+        self.put_raw(x, y, w, h, &src)?;
+        self.has_remote_pixels = has_remote_pixels;
+        Ok(())
     }
 }
 
@@ -1045,7 +1052,9 @@ fn resize_rfb(frame: &mut Framebuffer, w: u32, h: u32, preserve: bool) {
     // Retain overlapping pixels so adjusting the subscription needs no full request.
     let (old_w, old_h) = (frame.width, frame.height);
     let old = std::mem::take(&mut frame.bgra);
+    let has_remote_pixels = frame.has_remote_pixels;
     frame.resize(w, h);
+    frame.has_remote_pixels = has_remote_pixels;
     let row_bytes = w.min(old_w) as usize * 4;
     for y in 0..h.min(old_h) as usize {
         let (src, dst) = (y * old_w as usize * 4, y * w as usize * 4);

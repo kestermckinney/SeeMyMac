@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 /// Serves one client: no auth, `w`x`h` framebuffer filled red, optional two monitors.
 /// Records what the client sends in `log`.
 fn fake_mac(w: u16, h: u16, two_monitors: bool) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    fake_mac_with_frame_delay(w, h, two_monitors, Duration::ZERO)
+}
+
+fn fake_mac_with_frame_delay(w: u16, h: u16, two_monitors: bool, frame_delay: Duration) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -66,6 +70,7 @@ fn fake_mac(w: u16, h: u16, two_monitors: bool) -> (u16, std::sync::mpsc::Receiv
                 m.extend(0u32.to_be_bytes());
             }
         }
+        std::thread::sleep(frame_delay);
         s.write_all(&m).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(200))).ok();
         let mut all = vec![];
@@ -1590,7 +1595,8 @@ fn rejected_login_asks_again_and_saves_the_new_password(cx: &mut TestAppContext)
 fn boxes_show_every_connection_and_keep_a_screenshot(cx: &mut TestAppContext) {
     // Real threads (the fake Mac, the screenshot) wake the UI.
     cx.executor().allow_parking();
-    let (port, _rx) = fake_mac(32, 18, false);
+    // The server sends its first frame after the normal screenshot deadline.
+    let (port, _rx) = fake_mac_with_frame_delay(32, 18, false, crate::shots::SHOT_DELAY + Duration::from_millis(350));
     let (view, cx) = cx.add_window_view(|window, cx| App::new(store_with(Some(port)), None, window, cx));
     draw(cx);
     assert!(cx.debug_bounds("start").is_some() && cx.debug_bounds("card-1").is_some(), "both connections have a box at start-up");
