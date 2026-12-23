@@ -25,8 +25,10 @@ fn main() {
 /// Run outside an .app bundle (`cargo run`), macOS names the application menu after the
 /// executable, `see_my_mac`. An Info.plist embedded in the binary's `__TEXT,__info_plist`
 /// section gives it the bundle's name instead. (The .app's own Info.plist takes precedence.)
+/// Store builds go without: App Store Connect rejects an embedded plist that has no
+/// CFBundleIdentifier (ITMS-90049), and they always run from the .app.
 fn embed_macos_name() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") || std::env::var_os("CARGO_FEATURE_STORE").is_some() {
         return;
     }
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo")).join("Info.plist");
