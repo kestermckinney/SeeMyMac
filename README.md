@@ -101,9 +101,9 @@ SeeMyMac starts with a box for every saved connection; click one to connect, or 
 pencil to edit the connection. The boxes button on the
 toolbar shows the same view over an open session. A green dot marks the computers that are connected.
 
-A small screenshot is saved about two seconds after each connection is made and shown in that
-computer's box while it is not connected. The pictures are kept in a `screenshots` folder beside
-`connections.json`, readable only by you. Settings → General → *Save a screenshot after connecting*
+A small screenshot is saved about two seconds after each connection is made, once the remote
+desktop has sent a picture. It appears in the computer's box while it is disconnected. The pictures
+are kept in a `screenshots` folder beside `connections.json`, readable only by you. Settings → General → *Save a screenshot after connecting*
 turns this off and deletes them; deleting a connection deletes its screenshot too.
 
 ## RDP (Remote Desktop Protocol)
