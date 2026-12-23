@@ -7,8 +7,7 @@
 #
 # An approved version is released by hand in App Store Connect.
 #
-# Environment: NOTARY_API_KEY (base64 .p8), NOTARY_API_KEY_ID, NOTARY_API_ISSUER_ID, BUNDLE_ID, and
-# for submit USES_NON_EXEMPT_ENCRYPTION (true or false).
+# Environment: NOTARY_API_KEY (base64 .p8), NOTARY_API_KEY_ID, NOTARY_API_ISSUER_ID, BUNDLE_ID.
 set -euo pipefail
 action="${1:?upload or submit}"; platform="${2:?ios or macos}"; package="${3:?the .ipa or .pkg}"
 [[ -f "${package}" ]] || { echo "error: ${package} not found" >&2; exit 1; }
@@ -28,10 +27,6 @@ upload)
     ;;
 submit)
     version="${4:?version}"
-    case "${USES_NON_EXEMPT_ENCRYPTION:-}" in
-        true|false) ;;
-        *) echo "error: set the USES_NON_EXEMPT_ENCRYPTION repository variable to true or false (packaging/STORES.md)" >&2; exit 1 ;;
-    esac
     key="${RUNNER_TEMP:?}/asc_api_key.json"
     python3 - "${key}" <<'PY'
 import base64, json, os, sys
@@ -49,7 +44,7 @@ PY
     fastlane deliver --api_key_path "${key}" --app_identifier "${BUNDLE_ID:?}" --app_version "${version}" "${args[@]}" \
         --skip_binary_upload true --skip_screenshots true --metadata_path "${metadata}" \
         --submit_for_review true --automatic_release false --run_precheck_before_submit false --force true \
-        --submission_information "{\"export_compliance_uses_encryption\": ${USES_NON_EXEMPT_ENCRYPTION}, \"add_id_info_uses_idfa\": false}"
+        --submission_information '{"export_compliance_uses_encryption": false, "add_id_info_uses_idfa": false}'
     ;;
 *) echo "error: unknown action ${action}" >&2; exit 2 ;;
 esac

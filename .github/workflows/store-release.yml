@@ -162,7 +162,6 @@ jobs:
       NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY }}
       NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
       NOTARY_API_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
-      USES_NON_EXEMPT_ENCRYPTION: ${{ vars.USES_NON_EXEMPT_ENCRYPTION }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8

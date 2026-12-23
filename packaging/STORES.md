@@ -56,7 +56,6 @@ The Microsoft Store package's version is SeeMyMac's with a fourth number, always
 | Variable | Value |
 | --- | --- |
 | `MSSTORE_PRODUCT_ID` | SeeMyMac's Store ID (Product identity page) |
-| `USES_NON_EXEMPT_ENCRYPTION` | `true` or `false`: your answer to Apple's export compliance question. SeeMyMac contains its own encryption (TLS, SRTP, WireGuard through Tailscale), not only the system's |
 | `STORE_SUBMIT` | `true`, once the first version is in each store |
 | `MSIX_IDENTITY_NAME`, `MSIX_PUBLISHER`, `MSIX_PUBLISHER_DISPLAY_NAME` | Only to override the defaults |
 
