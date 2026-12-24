@@ -3,8 +3,8 @@ name: Windows x64 check
 # Run by hand (PERFORMANCE_PLAN.md W1) on GitHub's x64 Windows runner:
 #   compare   the x86 and x64 builds of the same source: decode benchmark, launch time,
 #             idle CPU and memory.
-#   installer builds the combined installer, then installs the latest published release
-#             (x86 on this PC), upgrades it to the new installer's x64 build, checks the saved
+#   installer builds the combined installer, then installs 0.6.1, the last release without an
+#             x64 build (so x86 on this PC), upgrades it to the new installer's x64 build, checks the saved
 #             data survives, uninstalls and installs again from clean.
 
 on:
@@ -103,12 +103,13 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: ./packaging/ci/build-windows.ps1
-      - name: Download the latest published installer
+      # Not the latest: from 1.0.0 the installer already picks x64 here.
+      - name: Download the 0.6.1 installer
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --repo $env:GITHUB_REPOSITORY --pattern 'SeeMyMac-*-setup.exe' --dir published
+          gh release download v0.6.1 --repo $env:GITHUB_REPOSITORY --pattern 'SeeMyMac-*-setup.exe' --dir published
           if ($LASTEXITCODE) { exit 1 }
           Get-ChildItem published
       - name: Upgrade, retained data and clean install
