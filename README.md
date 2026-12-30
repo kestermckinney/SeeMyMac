@@ -1,5 +1,10 @@
 # SeeMyMac
 
+[![Latest release](https://img.shields.io/github/v/release/kestermckinney/SeeMyMac?style=flat-square)](https://github.com/kestermckinney/SeeMyMac/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/kestermckinney/SeeMyMac/total?style=flat-square)](https://github.com/kestermckinney/SeeMyMac/releases)
+[![License](https://img.shields.io/github/license/kestermckinney/SeeMyMac?style=flat-square)](LICENSE)
+[![Linux tests](https://img.shields.io/github/actions/workflow/status/kestermckinney/SeeMyMac/linux-tests.yml?branch=main&style=flat-square&label=Linux%20tests)](https://github.com/kestermckinney/SeeMyMac/actions/workflows/linux-tests.yml)
+
 SeeMyMac is a cross-platform screen sharing application built with Rust and GPUI.
 
 ## Install SeeMyMac
